@@ -24,7 +24,7 @@ const ACCOUNTS = (() => {
     if (!key) return null;
     const img = document.createElement('img');
     img.className = 'platform-logo-img';
-    img.src = 'assets/logos/logo_' + key + '.png';
+    img.src = 'assets/logos/thumbs/logo_' + key + '.png';
     img.alt = platform.label || id;
     img.loading = 'lazy';
     img.decoding = 'async';
