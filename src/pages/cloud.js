@@ -27,6 +27,7 @@ const ACCOUNTS = (() => {
     img.src = 'assets/logos/logo_' + key + '.png';
     img.alt = platform.label || id;
     img.loading = 'lazy';
+    img.decoding = 'async';
     return img;
   }
   const PLATFORM_META = {

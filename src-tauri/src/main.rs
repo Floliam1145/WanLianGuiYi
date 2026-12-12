@@ -1541,6 +1541,44 @@ fn main() {
 
 
 
+            if std::env::var("YUNX_NAVTEST").is_ok() {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                    if let Some(win) = handle.get_webview_window("main") {
+                        let _ = win.eval(
+                            r#"(async () => {
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const results = [];
+  const waitFor = async (check, timeout = 8000) => {
+    const t0 = performance.now();
+    while (!check() && performance.now() - t0 < timeout) await sleep(25);
+    return Math.round(performance.now() - t0);
+  };
+  for (let round = 0; round < 3; round++) {
+    const t0 = performance.now();
+    await window.Yunx.router.go('cloud');
+    const cards = await waitFor(() => document.querySelectorAll('.platform-logo-img').length >= 17);
+    const t1 = performance.now();
+    // 点击第一个网盘卡片（进入浏览，含网络请求）
+    const card = document.querySelector('.list-row.clickable');
+    let browse = 'n/a';
+    if (card) {
+      card.click();
+      const done = await waitFor(() => document.querySelector('.browse-title') !== null);
+      browse = Math.round(performance.now() - t1);
+    }
+    results.push('R' + round + '[cloud ready=' + Math.round(performance.now() - t0) + ' cards=' + cards + ' browse=' + browse + ']');
+    // 返回列表
+    const back = Array.from(document.querySelectorAll('button')).find(b => b.title && b.title.includes('返回'));
+    if (back) back.click();
+    await sleep(800);
+  }
+  await window.__TAURI__.core.invoke('selftest_report', { list: results.join(' | ').slice(0, 900), err: '' });
+})();"#);
+                    }
+                });
+            }
             // 主窗口尺寸变化时：内嵌登录视图跟随 + 记忆尺寸（防抖）
             if let Some(main_win) = app.get_window("main") {
                 let handle = app.handle().clone();
