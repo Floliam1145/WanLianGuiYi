@@ -1058,7 +1058,7 @@ fn kill_pid(pid: u32) {
 /// 端口是否可连（引擎存活探测）
 fn port_alive(port: u16) -> bool {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&address, Duration::from_millis(800)).is_ok()
+    TcpStream::connect_timeout(&address, Duration::from_millis(180)).is_ok()
 }
 
 /// 让系统分配一个空闲端口（监听后立刻释放，交给引擎进程绑定）

@@ -117,11 +117,11 @@ function renderAbout(host) {
   const heroTop = el('div', 'row');
   const logo = document.createElement('img');
   logo.src = 'assets/logos/app.png';
-  logo.alt = 'YunXi';
+  logo.alt = '万链归一';
   logo.style.cssText = 'flex:none;width:46px;height:46px;border-radius:14px;object-fit:contain;';
 
   const titleBox = el('div', 'grow');
-  const appName = el('div', null, 'YunXi');
+  const appName = el('div', null, '万链归一');
   appName.style.cssText = 'font-size:17px;font-weight:600;';
   const versionEl = el('div', 'hint', '版本读取中…');
   titleBox.append(appName, versionEl, hint('网盘分享链接解析与多线程下载工具（Rust + Tauri 版）'));
@@ -141,7 +141,7 @@ function renderAbout(host) {
   const licenseCard = el('div', 'card stack');
   licenseCard.append(
     hint(
-      'YunXi 以 GNU Affero 通用公共许可证第 3 版（AGPL-3.0）开源发布，' +
+      '万链归一 以 GNU Affero 通用公共许可证第 3 版（AGPL-3.0）开源发布，' +
         '移植并重写自 CYQawa/YunX（Android，AGPL-3.0）。本版本为第三方维护的桌面重写版，' +
         '非原项目官方发布，上游代码版权归原作者所有。你可以自由使用、修改和分发本程序，' +
         '但修改后的程序在通过网络提供服务时，也必须以 AGPL-3.0 公开源代码。',
@@ -179,7 +179,7 @@ function renderAbout(host) {
   host.append(disclaimerCard);
 
   /* ---------- 页脚 ---------- */
-  const footer = hint('YunXi · Rust + Tauri · AGPL-3.0');
+  const footer = hint('万链归一 · Rust + Tauri · AGPL-3.0');
   footer.style.textAlign = 'center';
   footer.style.padding = '6px 0 4px';
   host.append(footer);

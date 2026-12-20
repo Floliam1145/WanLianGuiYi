@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "YunXi",
+  "productName": "万链归一",
   "version": "1.0.0",
   "identifier": "com.yunx.desktop",
   "build": {
@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "YunXi",
+        "title": "万链归一",
         "width": 480,
         "height": 900,
         "minWidth": 400,
@@ -37,7 +37,7 @@
     "copyright": "Copyright (C) 2026 CYQawa",
     "category": "Utility",
     "shortDescription": "网盘分享链接解析与多线程下载工具",
-    "longDescription": "YunXi 支持夸克/UC/百度/天翼/115/123/迅雷等网盘分享解析、B站等视频平台解析下载、多账号管理与多引擎高速下载。",
+    "longDescription": "万链归一 支持夸克/UC/百度/天翼/115/123/迅雷等网盘分享解析、B站等视频平台解析下载、多账号管理与多引擎高速下载。",
     "windows": {
       "nsis": {
         "installMode": "currentUser",

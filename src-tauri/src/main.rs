@@ -1090,24 +1090,30 @@ async fn login_cancel(
 // ---------------- 引擎 ----------------
 
 #[tauri::command]
-fn engine_status() -> serde_json::Value {
-    let mut out = serde_json::Map::new();
-    for engine in ["aria2", "gopeed"] {
-        let st = yunx_core::provision::status(engine);
-        let path = yunx_core::provision::local_exe(engine)
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        out.insert(
-            engine.to_string(),
-            serde_json::json!({
-                "installed": st.installed,
-                "version": st.version,
-                "running": st.running,
-                "path": path,
-            }),
-        );
-    }
-    serde_json::Value::Object(out)
+async fn engine_status() -> serde_json::Value {
+    // 端口探测可能阻塞数百毫秒甚至数秒：必须放到阻塞线程池，
+    // 否则同步命令在主线程执行会冻住整个界面（切页/点击无响应）。
+    tokio::task::spawn_blocking(|| {
+        let mut out = serde_json::Map::new();
+        for engine in ["aria2", "gopeed"] {
+            let st = yunx_core::provision::status(engine);
+            let path = yunx_core::provision::local_exe(engine)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            out.insert(
+                engine.to_string(),
+                serde_json::json!({
+                    "installed": st.installed,
+                    "version": st.version,
+                    "running": st.running,
+                    "path": path,
+                }),
+            );
+        }
+        serde_json::Value::Object(out)
+    })
+    .await
+    .unwrap_or_else(|_| serde_json::json!({}))
 }
 
 #[tauri::command]
@@ -1182,7 +1188,7 @@ async fn update_apply(app: tauri::AppHandle, url: String) -> Result<(), String> 
     }
     let tmp_dir = std::env::temp_dir().join("yunxi-update");
     std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
-    let setup = tmp_dir.join("YunXi-setup.exe");
+    let setup = tmp_dir.join("wanlian-setup.exe");
     eprintln!("[update] downloading {url}");
     // 下载（curl.exe：系统自带，支持进度简单）
     let mut curl = std::process::Command::new("curl.exe");
@@ -1204,12 +1210,13 @@ async fn update_apply(app: tauri::AppHandle, url: String) -> Result<(), String> 
     if !status.success() {
         return Err("安装包执行失败，请从发布页手动更新".into());
     }
-    // 找到安装后的新版本 exe 并启动（默认 currentUser 安装到 %LOCALAPPDATA%\YunXi）
+    // 找到安装后的新版本 exe 并启动（currentUser 安装到 %LOCALAPPDATA%\<productName>）
+    let local_app = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
     let candidates = [
-        std::env::var_os("LOCALAPPDATA")
-            .map(|p| std::path::PathBuf::from(p).join("YunXi").join("YunXi.exe")),
-        std::env::var_os("LOCALAPPDATA")
-            .map(|p| std::path::PathBuf::from(p).join("YunXi").join("yunx-desktop.exe")),
+        local_app.as_ref().map(|p| p.join("万链归一").join("yunx-desktop.exe")),
+        local_app.as_ref().map(|p| p.join("万链归一").join("YunXi.exe")),
+        local_app.as_ref().map(|p| p.join("YunXi").join("yunx-desktop.exe")),
+        local_app.as_ref().map(|p| p.join("YunXi").join("YunXi.exe")),
         std::env::current_exe().ok(),
     ];
     let new_exe = candidates
@@ -1333,7 +1340,7 @@ public class DragWin {
 '@
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'YunXi'
+$form.Text = '万链归一'
 $form.ClientSize = New-Object System.Drawing.Size(540, 168)
 $form.StartPosition = 'CenterScreen'
 $form.BackColor = [System.Drawing.Color]::FromArgb(32, 32, 32)
@@ -1486,7 +1493,7 @@ fn ensure_webview2() -> bool {
     } else {
         eprintln!("[webview2] still missing");
         ps_message(
-            "YunXi",
+            "万链归一",
             "WebView2 安装未完成（可能取消了权限确认）。请重试或手动安装：\nhttps://developer.microsoft.com/microsoft-edge/webview2/",
         );
         false
@@ -1541,44 +1548,9 @@ fn main() {
 
 
 
-            if std::env::var("YUNX_NAVTEST").is_ok() {
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(4));
-                    if let Some(win) = handle.get_webview_window("main") {
-                        let _ = win.eval(
-                            r#"(async () => {
-  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-  const results = [];
-  const waitFor = async (check, timeout = 8000) => {
-    const t0 = performance.now();
-    while (!check() && performance.now() - t0 < timeout) await sleep(25);
-    return Math.round(performance.now() - t0);
-  };
-  for (let round = 0; round < 3; round++) {
-    const t0 = performance.now();
-    await window.Yunx.router.go('cloud');
-    const cards = await waitFor(() => document.querySelectorAll('.platform-logo-img').length >= 17);
-    const t1 = performance.now();
-    // 点击第一个网盘卡片（进入浏览，含网络请求）
-    const card = document.querySelector('.list-row.clickable');
-    let browse = 'n/a';
-    if (card) {
-      card.click();
-      const done = await waitFor(() => document.querySelector('.browse-title') !== null);
-      browse = Math.round(performance.now() - t1);
-    }
-    results.push('R' + round + '[cloud ready=' + Math.round(performance.now() - t0) + ' cards=' + cards + ' browse=' + browse + ']');
-    // 返回列表
-    const back = Array.from(document.querySelectorAll('button')).find(b => b.title && b.title.includes('返回'));
-    if (back) back.click();
-    await sleep(800);
-  }
-  await window.__TAURI__.core.invoke('selftest_report', { list: results.join(' | ').slice(0, 900), err: '' });
-})();"#);
-                    }
-                });
-            }
+
+
+
             // 主窗口尺寸变化时：内嵌登录视图跟随 + 记忆尺寸（防抖）
             if let Some(main_win) = app.get_window("main") {
                 let handle = app.handle().clone();
