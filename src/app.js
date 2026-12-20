@@ -848,6 +848,8 @@ const resolveState = {
   cookie: '',
   kind: '',
   githubHint: false,
+  directHint: false, // 输入看起来是普通 http(s) 直链
+  direct: false, // 当前解析结果来自普通链接
   mode: 'input', // input | browse | github | video
   video: null, // 视频解析结果
   loading: false,
@@ -948,7 +950,7 @@ function buildResolveInput() {
   const textarea = el('textarea', 'textarea');
   textarea.rows = 3;
   textarea.id = 'rs-link';
-  textarea.placeholder = '粘贴夸克 / UC / 百度 / 迅雷 / 139 / 123 / 115 / 蓝奏云 / 光鸭 分享链接，或整段分享文案';
+  textarea.placeholder = '粘贴网盘分享链接、视频链接、GitHub 直链或任意 http(s) 直链';
   textarea.value = resolveState.link;
   textarea.addEventListener('input', () => {
     resolveState.link = textarea.value;
@@ -1022,7 +1024,7 @@ function buildResolveInput() {
 function buildResolveTips() {
   const tips = el('div', 'hint');
   tips.innerHTML =
-    '支持：夸克 / UC / 百度 / 迅雷 / 139 / 123 / 115 / 蓝奏云 / 光鸭云盘，以及 GitHub 文件直链、B站 / AcFun / 抖音 / 快手 / 微博 / 小红书 / Pixiv 视频与图集。<br />' +
+    '支持：夸克 / UC / 百度 / 迅雷 / 139 / 123 / 115 / 蓝奏云 / 光鸭云盘，以及 GitHub 文件直链、B站 / AcFun / 抖音 / 快手 / 微博 / 小红书 / Pixiv 视频与图集、普通 http(s) 直链。<br />' +
     '提示：解析失败多半是 Cookie 失效，重新登录网盘复制 Cookie 再试；Ctrl + Enter 可直接解析。';
   return tips;
 }
@@ -1039,6 +1041,7 @@ async function detectKindNow() {
   if (!url) {
     resolveState.kind = '';
     resolveState.githubHint = false;
+    resolveState.directHint = false;
     resolveState.kindUrl = '';
     updateKindUi();
     return;
@@ -1054,10 +1057,12 @@ async function detectKindNow() {
     if (requestedUrl !== resolveState.kindUrl) return; // 输入已变，丢弃旧结果
     resolveState.kind = kind ? String(kind) : '';
     resolveState.githubHint = !kind && /github\.com|raw\.githubusercontent\.com/i.test(url);
+    resolveState.directHint = !kind && !resolveState.githubHint && /^https?:\/\//i.test(url);
   } catch (err) {
     console.warn('[Yunx] pan_kind 失败：' + errorText(err));
     resolveState.kind = '';
     resolveState.githubHint = false;
+    resolveState.directHint = false;
   }
   updateKindUi();
 }
@@ -1073,6 +1078,9 @@ function updateKindUi() {
       className = 'chip chip-primary';
     } else if (resolveState.githubHint) {
       label = 'GitHub 直链';
+      className = 'chip chip-primary';
+    } else if (resolveState.directHint) {
+      label = '普通链接';
       className = 'chip chip-primary';
     } else if (url) {
       label = '不支持的链接';
@@ -1097,6 +1105,7 @@ async function doParse() {
   resolveState.error = '';
   resolveState.mode = 'input';
   resolveState.dirError = '';
+  resolveState.direct = false;
   repaintResolve();
 
   try {
@@ -1128,6 +1137,24 @@ async function doParse() {
         resolveState.mode = 'video';
         repaintResolve();
         toast('已识别为 ' + vkind + ' 内容', 'success');
+        return;
+      }
+      // 普通链接：任意 http(s) 直链 → 探测文件名/大小 → 复用文件列表视图
+      if (/^https?:\/\//i.test(url)) {
+        const info = await invoke('direct_parse', { url });
+        resolveState.direct = true;
+        resolveState.kind = '普通链接';
+        resolveState.files = [{
+          fid: String((info && info.url) || url),
+          file_name: String((info && info.file_name) || 'download.bin'),
+          size: num(info && info.size),
+          dir: false,
+        }];
+        resolveState.stack = [];
+        resolveState.loading = false;
+        resolveState.mode = 'browse';
+        repaintResolve();
+        toast('已识别为普通链接', 'success');
         return;
       }
       throw new Error('无法识别的链接（支持夸克 / UC / 百度 / 迅雷 / 139 / 123 / 115 / 蓝奏云 / 光鸭 / 视频平台，以及 GitHub 文件直链）');
@@ -1200,6 +1227,7 @@ function backToInput() {
   resolveState.stack = [];
   resolveState.dirError = '';
   resolveState.error = '';
+  resolveState.direct = false;
   repaintResolve();
 }
 
@@ -1652,7 +1680,10 @@ async function startFileDownload(file, index) {
   const existing = dlJobs.get(fileName);
   if (existing && existing.active) return;
 
-  const prepared = await prepareLinkDialog(file, index);
+  // 普通链接：探测到的直链直接下载，不需要网盘「获取下载链接」对话框
+  const prepared = resolveState.direct
+    ? { url: String(file.fid || ''), name: String(file.file_name || ''), size: num(file.size), noSave: false }
+    : await prepareLinkDialog(file, index);
   if (!prepared || !prepared.url) return;
 
   const job = {

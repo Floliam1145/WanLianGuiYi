@@ -7,10 +7,12 @@ A Windows desktop app for parsing cloud-drive share links and downloading files 
 - **Cloud drives**: Quark, UC, Baidu, Tianyi 139, GuangYa, Lanzou (incl. premium), 115, 123, Tianyi 189, Xunlei
 - **Video**: Bilibili, AcFun, Douyin, Kuaishou, Weibo, Xiaohongshu, Pixiv
 - **GitHub**: release assets and raw links
+- **Any HTTP(S) direct link**: paste any file URL — filename and size are detected automatically
 
 ## Features
 
 - **Share-link parsing**: detects the cloud drive automatically, parses the shared content, and downloads the selected files directly
+- **Direct-link download**: paste any http(s) URL; the app probes its filename/size (HEAD + Range) and downloads it via the task manager (pause/resume/retry, all three engines)
 - **Video parsing**: resolves title, author and per-quality direct links; supports image galleries
 - **Multi-account**: multiple accounts per platform, switchable at any time; web sign-in, account/password sign-in, manual Cookie
 - **Drive browsing**: browse your personal drive after signing in, with breadcrumb navigation, file search, rename and delete

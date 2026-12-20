@@ -366,7 +366,17 @@ export const EN = {
   "复制校验值": "Copy SHA-256",
   "构建来源": "Build source",
   "版本 ": "Version ",
-  "最大化或还原": "Maximize or restore"
+  "最大化或还原": "Maximize or restore",
+  "普通链接": "Direct link",
+  "已识别为普通链接": "Detected as direct link",
+  "支持：夸克 / UC / 百度 / 迅雷 / 139 / 123 / 115 / 蓝奏云 / 光鸭云盘，以及 GitHub 文件直链、B站 / AcFun / 抖音 / 快手 / 微博 / 小红书 / Pixiv 视频与图集、普通 http(s) 直链。": "Supports Quark / UC / Baidu / Xunlei / 139 / 123 / 115 / Lanzou / GuangYa, plus GitHub direct links, Bilibili / AcFun / Douyin / Kuaishou / Weibo / Xiaohongshu / Pixiv videos and galleries, and any http(s) direct link.",
+  "粘贴网盘分享链接、视频链接、GitHub 直链或任意 http(s) 直链": "Paste a drive share link, video link, GitHub link, or any http(s) direct URL",
+  "不是有效的链接": "Not a valid link",
+  "只支持 http/https 链接": "Only http/https links are supported",
+  "无法访问链接": "Cannot access link",
+  "无法访问链接（": "Cannot access link (",
+  "无法访问链接：": "Cannot access link: ",
+  "不是可下载的链接": "Not a downloadable link"
 };
 
 /** 片段规则：带尾随空格 / 冒号 / "（" / "，共" 结尾，或英文值以空格结尾的 key */
@@ -404,6 +414,7 @@ const INFIXES = [
   [' 张）', ' images)'],
   ['共 ', 'Total '],
   [' 线程', ' threads'],
+  ['普通链接 · ', 'Direct link · '],
   ['（', '('],
   ['）', ')'],
   ['，', ', '],

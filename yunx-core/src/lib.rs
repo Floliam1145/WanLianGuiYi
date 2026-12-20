@@ -6,6 +6,7 @@ pub mod accounts;
 pub mod cloud;
 pub mod aria2;
 pub mod download;
+pub mod direct;
 pub mod github;
 pub mod gopeed;
 pub mod hls;

@@ -95,6 +95,18 @@ fn github_parse(url: String) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({ "url": f.url, "file_name": f.file_name }))
 }
 
+/// 普通直链解析：任意 http(s) 链接 → 探测文件名/大小（用于「普通链接下载」）。
+#[tauri::command]
+async fn direct_parse(url: String) -> Result<serde_json::Value, String> {
+    let f = yunx_core::direct::parse(&url).await.map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "url": f.url,
+        "file_name": f.file_name,
+        "size": f.size,
+        "content_type": f.content_type,
+    }))
+}
+
 fn emit_progress(app: &tauri::AppHandle, file_name: &str, downloaded: u64, total: Option<u64>) {
     let _ = app.emit(
         "download-progress",
@@ -1620,6 +1632,7 @@ fn main() {
 
 
 
+
             // 主窗口尺寸变化时：内嵌登录视图跟随 + 记忆尺寸（防抖）
             if let Some(main_win) = app.get_window("main") {
                 let handle = app.handle().clone();
@@ -1744,6 +1757,7 @@ fn main() {
             pan_prepare_link,
             pan_download_url,
             github_parse,
+            direct_parse,
             download,
             task_list,
             task_add,
