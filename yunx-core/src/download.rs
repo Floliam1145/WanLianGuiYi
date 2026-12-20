@@ -238,7 +238,7 @@ mod parallel_tests {
     #[ignore]
     async fn parallel_download_with_huge_thread_count() {
         let url = std::env::var("YUNX_TEST_URL")
-            .unwrap_or_else(|_| "https://github.com/Floliam1145/WanLianGuiYi/releases/download/v1.0.0/YunXi_1.0.0_x64-setup.exe".to_string());
+            .unwrap_or_else(|_| "https://github.com/Floliam1145/WanLianGuiYi/releases/download/v1.0.1/WanLianGuiYi_1.0.1_x64-setup.exe".to_string());
         let expected: u64 = std::env::var("YUNX_TEST_SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(4_000_000);
         let dir = std::env::temp_dir().join("yunx-test-parallel");
         let _ = std::fs::create_dir_all(&dir);
