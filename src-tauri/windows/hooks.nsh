@@ -7,6 +7,11 @@
   DetailPrint "Removing legacy YunXi installation..."
   Delete "$DESKTOP\YunXi.lnk"
   Delete "$SMPROGRAMS\YunXi.lnk"
+  ; 旧 1.0.0 的 update_apply 在安装完成后会探测 %LOCALAPPDATA%\YunXi\yunx-desktop.exe 候选并重启它。
+  ; 旧 exe 仍在运行（被占用删不掉）时先重命名（同卷 rename 可行），让旧更新器的候选探测失败，
+  ; 否则旧更新器会把旧 1.0.0 又启动回来（与 POSTINSTALL 启动的 1.0.2 双开）。
+  IfFileExists "$LOCALAPPDATA\YunXi\yunx-desktop.exe" 0 +2
+    Rename "$LOCALAPPDATA\YunXi\yunx-desktop.exe" "$LOCALAPPDATA\YunXi\yunx-desktop.exe.old"
   RMDir /r "$LOCALAPPDATA\YunXi"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\YunXi"
   ; 旧版 WebView2 缓存目录（旧 identifier，安全可删）
