@@ -10,7 +10,7 @@
 'use strict';
 
 /* 链接地址（与后端 update.rs 使用的仓库保持一致） */
-const REPO_URL = 'https://github.com/Floliam1145/YunXi-Desktop';
+const REPO_URL = 'https://github.com/Floliam1145/WanLianGuiYi';
 const UPSTREAM_URL = 'https://github.com/CYQawa/YunX';
 const LICENSE_URL = 'https://www.gnu.org/licenses/agpl-3.0.txt';
 

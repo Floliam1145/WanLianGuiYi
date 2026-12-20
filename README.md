@@ -21,7 +21,7 @@ A Windows desktop app for parsing cloud-drive share links and downloading files 
 
 ## Download
 
-Get the latest release from [Releases](https://github.com/Floliam1145/YunXi-Desktop/releases):
+Get the latest release from [Releases](https://github.com/Floliam1145/WanLianGuiYi/releases):
 
 | Edition | File | Notes |
 | --- | --- | --- |

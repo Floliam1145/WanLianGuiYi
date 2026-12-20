@@ -1,12 +1,12 @@
-//! 更新检测：查询本仓库（Floliam1145/YunXi-Desktop）最新 Release。
+//! 更新检测：查询本仓库（Floliam1145/WanLianGuiYi）最新 Release。
 //! 对齐 Kotlin 版 UpdateChecker：发现新版本 → 打开发布页/下载安装包，不擅自杀换自身。
 
 use anyhow::{bail, Result};
 use serde::Deserialize;
 
-const LATEST_URL: &str = "https://api.github.com/repos/Floliam1145/YunXi-Desktop/releases/latest";
+const LATEST_URL: &str = "https://api.github.com/repos/Floliam1145/WanLianGuiYi/releases/latest";
 const RELEASES_URL: &str =
-    "https://api.github.com/repos/Floliam1145/YunXi-Desktop/releases?per_page=15";
+    "https://api.github.com/repos/Floliam1145/WanLianGuiYi/releases?per_page=15";
 /// 国内直连 GitHub 慢/失败时的兜底镜像前缀（与上游同款）
 pub const MIRROR_PREFIX: &str = "https://cdn.gh-proxy.org/";
 
