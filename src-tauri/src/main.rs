@@ -1554,6 +1554,13 @@ fn migrate_legacy_brand() {
         }
     }
 
+    // 旧自动更新遗留的临时安装包（%TEMP%\yunxi-update）
+    let old_update_tmp = std::env::temp_dir().join("yunxi-update");
+    if old_update_tmp.is_dir() && std::fs::remove_dir_all(&old_update_tmp).is_ok() {
+        removed = true;
+        eprintln!("[migrate] removed legacy update temp dir");
+    }
+
     // 旧 identifier 的 WebView2 缓存目录（纯缓存，可安全删除）
     let old_webview = local.join("com.yunx.desktop.rs");
     if old_webview.is_dir() && std::fs::remove_dir_all(&old_webview).is_ok() {
