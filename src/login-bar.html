@@ -70,6 +70,14 @@
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') cancel();
     });
+    // 多语言：跟随设置（默认自动检测系统语言）
+    (async () => {
+      try {
+        const lang = invoke ? (await invoke('settings_get').catch(() => null)) : null;
+        const m = await import('./i18n.js');
+        m.initI18n(lang && lang.language ? lang.language : 'auto');
+      } catch (_) {}
+    })();
   </script>
 </body>
 </html>

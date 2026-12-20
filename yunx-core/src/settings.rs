@@ -29,6 +29,8 @@ pub struct Settings {
     pub threads_aria2: u32,
     /// 引擎独立线程数：gopeed
     pub threads_gopeed: u32,
+    /// 界面语言：auto（跟随系统）/ zh / en
+    pub language: String,
 }
 
 impl Default for Settings {
@@ -47,6 +49,7 @@ impl Default for Settings {
             threads_builtin: 8,
             threads_aria2: 16,
             threads_gopeed: 16,
+            language: "auto".to_string(),
         }
     }
 }
@@ -120,6 +123,13 @@ impl Settings {
                 if let Ok(v) = value.parse::<u32>() {
                     self.threads_gopeed = v.clamp(1, 16384);
                 }
+            }
+            "language" => {
+                self.language = match value.trim().to_lowercase().as_str() {
+                    "zh" => "zh".to_string(),
+                    "en" => "en".to_string(),
+                    _ => "auto".to_string(),
+                };
             }
             _ => {}
         }

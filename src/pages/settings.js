@@ -27,7 +27,7 @@ const SETTINGS = (() => {
   const SECTIONS = [
     { id: 'download', title: '下载', summary: '引擎部署 · 线程数 · 保存目录' },
     { id: 'network', title: '网络', summary: 'GitHub 镜像 · Token' },
-    { id: 'appearance', title: '外观', summary: '主题色 · 深浅色' },
+    { id: 'appearance', title: '外观', summary: '主题色 · 深浅色 · 语言' },
     { id: 'datalog', title: '数据与日志', summary: '数据目录 · 任务数据' },
     { id: 'about', title: '关于与更新', summary: '版本 · 更新检查 · 开源许可' },
   ];
@@ -467,6 +467,24 @@ const SETTINGS = (() => {
           (v) => setSetting('theme', v)
         )
       );
+      card.append(el('div', 'divider'));
+      card.append(sectionLabel('语言'));
+      card.append(
+        segmented(
+          [
+            { label: '跟随系统', value: 'auto' },
+            { label: '简体中文', value: 'zh' },
+            { label: 'English', value: 'en' },
+          ],
+          String(settings().language || 'auto'),
+          async (v) => {
+            await setSetting('language', v);
+            // 切换语言后重新加载界面（DOM 翻译按新语言重新应用）
+            window.location.reload();
+          }
+        )
+      );
+      card.append(el('div', 'hint', '界面语言跟随系统自动切换；也可在此手动指定。'));
     } else if (sectionId === 'datalog') {
       card.append(sectionLabel('数据目录'));
       card.append(el('div', 'hint', '任务与账号数据保存在：'));

@@ -1,3 +1,4 @@
+import { initI18n } from './i18n.js';
 /* ============================================================================
  * 云析 · 前端应用（原生 ES Module，无框架 / 无构建步骤）
  * ----------------------------------------------------------------------------
@@ -33,6 +34,9 @@ const DEFAULT_SETTINGS = {
   threads_gopeed: 16,
   save_dir: '',
   mirror_prefix: '',
+  github_token: '',
+  quark_no_save_download: 'false',
+  language: 'auto',
 };
 
 /** 页面显示名（提示文案用） */
@@ -399,6 +403,13 @@ function normalizeSettings(raw) {
   if (saveDir !== undefined) out.save_dir = String(saveDir || '');
   const mirror = pick('mirror_prefix', 'mirrorPrefix');
   if (mirror !== undefined) out.mirror_prefix = String(mirror || '');
+  // 以下字段之前漏在白名单外：启动后从后端读到的值会被丢弃（设置页显示为空/默认）
+  const gh = pick('github_token', 'githubToken');
+  if (gh !== undefined) out.github_token = String(gh || '');
+  const noSave = pick('quark_no_save_download', 'quarkNoSaveDownload');
+  if (noSave !== undefined) out.quark_no_save_download = String(noSave);
+  const language = pick('language');
+  if (language !== undefined) out.language = String(language || 'auto');
   return out;
 }
 
@@ -2054,6 +2065,8 @@ async function boot() {
   initTitleBar();
   initRail();
   await loadSettings();
+  // 多语言：按设置（auto=跟随系统）启用；英文模式下 DOM 自动翻译
+  initI18n(setting('language', 'auto'));
   await initGlobalEvents();
 
   router.register('resolve', renderResolve);

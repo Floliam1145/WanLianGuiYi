@@ -1,70 +1,70 @@
-# 万链归一
+# WanLianGuiYi (万链归一)
 
-网盘分享链接解析与多线程下载工具（Windows 桌面应用）。粘贴分享链接，就能浏览分享内容并直接下载文件。
+A Windows desktop app for parsing cloud-drive share links and downloading files with multi-threading. Paste a share link, browse the content, and download directly.
 
-## 支持平台
+## Supported platforms
 
-- 网盘：夸克、UC、百度、天翼139（和彩云）、光鸭、蓝奏云（含优享版）、115、123 云盘、天翼189、迅雷
-- 视频：B站、AcFun、抖音、快手、微博、小红书、Pixiv
-- GitHub：Release 附件 / raw 直链
+- **Cloud drives**: Quark, UC, Baidu, Tianyi 139, GuangYa, Lanzou (incl. premium), 115, 123, Tianyi 189, Xunlei
+- **Video**: Bilibili, AcFun, Douyin, Kuaishou, Weibo, Xiaohongshu, Pixiv
+- **GitHub**: release assets and raw links
 
-## 功能
+## Features
 
-- **分享链接解析**：自动识别网盘并解析分享内容，支持整段分享文案自动拆出链接与提取码，浏览分享目录后点击文件即可取直链下载
-- **视频解析**：粘贴作品链接解析标题、作者与各清晰度直链；图集同样支持
-- **多账号管理**：每个平台可保存多个账号并随时切换；支持网页登录、账号密码登录、手动填写 Cookie
-- **云盘浏览**：登录后浏览个人网盘目录，支持面包屑导航、文件搜索、重命名与删除
-- **下载引擎**：内置分片 / Aria2 / Gopeed 三种引擎可选，各自独立线程数；支持 HLS(m3u8) 下载与分片并发
-- **夸克免转存**：可选择免转存直接取链，或转存到临时目录再取链（失败时一键切换）
-- **自动更新**：应用内检查更新，一键下载安装新版本
-- **登录态直连**：网页登录使用内置 WebView2，不随包分发浏览器内核
+- **Share-link parsing**: detects the cloud drive automatically, parses the shared content, and downloads the selected files directly
+- **Video parsing**: resolves title, author and per-quality direct links; supports image galleries
+- **Multi-account**: multiple accounts per platform, switchable at any time; web sign-in, account/password sign-in, manual Cookie
+- **Drive browsing**: browse your personal drive after signing in, with breadcrumb navigation, file search, rename and delete
+- **Download engines**: Built-in chunked / Aria2 / Gopeed, with independent thread settings; HLS (m3u8) support
+- **Quark no-save option**: get direct links without saving to your drive, or transfer-then-link with one-click fallback
+- **Auto-update**: check for updates inside the app and install with one click
+- **UI languages**: follows the system language automatically (Chinese / English)
 
-## 下载
+## Download
 
-到 [Releases](https://github.com/Floliam1145/YunXi-Desktop/releases) 下载：
+Get the latest release from [Releases](https://github.com/Floliam1145/YunXi-Desktop/releases):
 
-| 版本 | 文件 | 说明 |
+| Edition | File | Notes |
 | --- | --- | --- |
-| **安装版**（推荐） | `WanLianGuiYi_<版本>_x64-setup.exe` | 双击安装：按当前用户安装到 `%LOCALAPPDATA%\万链归一`，创建开始菜单与桌面快捷方式，可从「应用和功能」卸载。静默安装加 `/S` |
-| 便携版 | `WanLianGuiYi-portable-v<版本>.zip` | 免安装：解压后运行 `万链归一/万链归一.exe` |
+| **Installer** (recommended) | `WanLianGuiYi_<version>_x64-setup.exe` | Installs per-user to `%LOCALAPPDATA%\万链归一`, creates Start Menu and Desktop shortcuts, uninstallable from Apps & Features. Silent install: `/S` |
+| Portable | `WanLianGuiYi-portable-v<version>.zip` | No installation: unzip and run `万链归一/万链归一.exe` |
 
-系统要求：Windows 10 / 11（x64）。首次启动会自动检测并安装 WebView2 运行环境。
+Requires Windows 10 / 11 (x64). On first launch the app detects WebView2 and installs it automatically if missing.
 
-## 技术栈
+## Tech stack
 
 - Rust + [Tauri](https://tauri.app/) 2
-- WebView2（内嵌网页登录）
-- 内置分片引擎 + Aria2 / Gopeed（外部引擎，自动部署）
-- 持久化：JSON 文件（账号 / 下载任务 / 设置）
+- WebView2 (embedded web sign-in)
+- Built-in chunked engine + Aria2 / Gopeed (external engines, auto-provisioned)
+- Persistence: JSON files (accounts / download tasks / settings)
 
-## 构建
+## Build
 
-要求：Rust 工具链 + Node.js（Tauri CLI）+ NSIS（首次打包自动下载）。
+Requires: Rust toolchain + Node.js (Tauri CLI) + NSIS (downloaded automatically on first bundle).
 
 ```bash
 cargo build --release
 npx @tauri-apps/cli@2 build
 ```
 
-## 常见问题
+## FAQ
 
-本程序**没有数字签名**，Windows SmartScreen 可能提示「Windows 已保护你的电脑」：
-点「更多信息」→「仍要运行」即可。
+This app is **not code-signed**, so Windows SmartScreen may warn "Windows protected your PC":
+click "More info" → "Run anyway".
 
-## 数据与隐私
+## Data & privacy
 
-| 内容 | 位置 |
+| Content | Location |
 | --- | --- |
-| 账号、下载任务与设置 | `%LOCALAPPDATA%\yunx-rs` |
-| 下载的文件 | 设置页配置的下载目录 |
+| Accounts, tasks and settings | `%LOCALAPPDATA%\yunx-rs` |
+| Downloaded files | Download folder configured in Settings |
 
-- 所有数据仅保存在本机，不上传任何服务器。
-- 卸载程序只会移除安装目录，不会自动删除这些数据。
+- All data stays on this device and is never uploaded.
+- The uninstaller only removes the install directory and does not delete your data.
 
-## 免责声明
+## Disclaimer
 
-本项目仅供个人学习与技术交流，请遵守各网盘平台的服务条款，并自行承担使用风险。下载内容版权归原作者所有，请在下载后 24 小时内删除。
+This app is for personal study and technical exchange only. Follow each platform's terms of service and local laws, and use at your own risk. Downloaded content is copyrighted by its original authors; please delete it within 24 hours.
 
-## 开源协议
+## License
 
-本项目基于 [GNU AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.html) 开源，移植自 [CYQawa/YunX](https://github.com/CYQawa/YunX)（Android 版，AGPL-3.0）。
+Released under the [GNU AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.html), ported from [CYQawa/YunX](https://github.com/CYQawa/YunX) (Android, AGPL-3.0).

@@ -1551,6 +1551,8 @@ fn main() {
 
 
 
+
+
             // 主窗口尺寸变化时：内嵌登录视图跟随 + 记忆尺寸（防抖）
             if let Some(main_win) = app.get_window("main") {
                 let handle = app.handle().clone();
