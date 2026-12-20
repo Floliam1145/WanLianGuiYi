@@ -1517,6 +1517,7 @@ function paintJob(fileName) {
     if (textEl) {
       if (job.error) textEl.textContent = job.error;
       else if (job.done) textEl.textContent = '已保存到 ' + (job.path || '下载目录');
+      else if (job.active && job.phase === 'merging') textEl.textContent = '正在合成分片';
       else if (total > 0) textEl.textContent = fmtSize(job.downloaded) + ' / ' + fmtSize(total);
       else textEl.textContent = fmtSize(job.downloaded);
     }
@@ -1541,6 +1542,7 @@ function syncJobFromTask(task) {
   if (!job) return;
   job.downloaded = num(task.downloaded);
   if (num(task.total) > 0) job.total = num(task.total);
+  job.phase = String(task.phase || '');
   const st = String(task.status || '');
   if (st === 'done') {
     job.active = false;
@@ -1845,6 +1847,7 @@ const taskSavePath = (task) => String(taskField(task, 'save_path', 'savePath', '
 const taskTotal = (task) => num(taskField(task, 'total', 'total_size', 'totalSize'));
 const taskDownloaded = (task) => num(taskField(task, 'downloaded', 'downloaded_size', 'downloadedSize'));
 const taskSpeed = (task) => num(taskField(task, 'speed', 'speed_bps', 'speedBps'));
+const taskPhase = (task) => String(taskField(task, 'phase') || '');
 const taskError = (task) => String(taskField(task, 'error', 'error_msg', 'errorMessage') || '');
 const taskEngine = (task) => String(taskField(task, 'engine') || '');
 const taskCreated = (task) => taskField(task, 'created_at', 'createdAt');
@@ -1955,6 +1958,8 @@ function buildTaskCard(task) {
   const total = taskTotal(task);
   const downloaded = taskDownloaded(task);
   const percent = total > 0 ? Math.min(100, (downloaded * 100) / total) : status === 'done' ? 100 : 0;
+  // 分片全部下载完成后进入合并阶段：进度条下方显示「正在合成分片」
+  const merging = status === 'running' && taskPhase(task) === 'merging';
 
   const card = el('div', 'task-card');
   card.dataset.taskId = taskId(task);
@@ -1980,7 +1985,11 @@ function buildTaskCard(task) {
 
     const metaRow = el('div', 'progress-meta');
     metaRow.append(el('span', null, total > 0 ? fmtSize(downloaded) + ' / ' + fmtSize(total) : fmtSize(downloaded)));
-    metaRow.append(el('span', null, total > 0 ? percent.toFixed(1) + '%' : status === 'done' ? '100%' : ''));
+    if (merging) {
+      metaRow.append(el('span', 'merging-text', '正在合成分片'));
+    } else {
+      metaRow.append(el('span', null, total > 0 ? percent.toFixed(1) + '%' : status === 'done' ? '100%' : ''));
+    }
     card.append(metaRow);
   }
 

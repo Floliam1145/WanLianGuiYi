@@ -8,6 +8,8 @@ use tokio::io::AsyncWriteExt;
 pub struct Progress {
     pub downloaded: u64,
     pub total: Option<u64>,
+    /// 分片全部下载完成后、正在合并分片的阶段（前端据此显示「正在合成分片」）
+    pub merging: bool,
 }
 
 pub async fn fetch_to_file<F>(
@@ -49,11 +51,11 @@ where
         downloaded += chunk.len() as u64;
         if downloaded - last_report >= 512 * 1024 {
             last_report = downloaded;
-            on_progress(Progress { downloaded, total });
+            on_progress(Progress { downloaded, total, merging: false });
         }
     }
     file.flush().await.ok();
-    on_progress(Progress { downloaded, total });
+    on_progress(Progress { downloaded, total, merging: false });
     Ok(target)
 }
 
@@ -90,7 +92,12 @@ async fn probe_size(url: &str, headers: &[(String, String)]) -> Result<Option<u6
 }
 
 /// 下载一个分片（Range）到临时文件；校验写入字节数。
+///
+/// 重试策略：连接/请求错误（TLS 握手失败、超时、连接重置等）与写入字节不足都会重试，
+/// 最多 4 次（退避 0.5s/1s/1.5s）。`req.send().await` 的错误以前直接 `?` 返回不会重试，
+/// 高并发下载时偶发的 `tls handshake eof` 会让整个任务失败——现在会重试。
 async fn download_part(
+    client: &reqwest::Client,
     url: &str,
     headers: &[(String, String)],
     start: u64,
@@ -99,7 +106,7 @@ async fn download_part(
     tx: tokio::sync::mpsc::UnboundedSender<u64>,
 ) -> Result<()> {
     let expected = end - start + 1;
-    let client = build_client()?;
+    let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..=3 {
         let mut req = client
             .get(url)
@@ -107,12 +114,25 @@ async fn download_part(
         for (k, v) in headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        let resp = req.send().await.context("分片请求失败")?;
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(anyhow::Error::new(e).context("分片请求失败"));
+                if attempt < 3 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1) as u64)).await;
+                }
+                continue;
+            }
+        };
         if resp.status().as_u16() == 200 {
             bail!("服务器忽略 Range（返回 200 整文件）：应回退单流下载");
         }
         if resp.status().as_u16() != 206 {
-            bail!("分片 [{}..{}] 请求失败 HTTP {}", start, end, resp.status());
+            last_err = Some(anyhow::anyhow!("分片 [{}..{}] 请求失败 HTTP {}", start, end, resp.status()));
+            if attempt < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1) as u64)).await;
+            }
+            continue;
         }
         let mut file = tokio::fs::File::create(path)
             .await
@@ -139,12 +159,18 @@ async fn download_part(
             let _ = tx.send(written);
             return Ok(());
         }
-        if attempt == 3 {
-            bail!("分片 [{}..{}] 写入字节不足（{} / {}）", start, end, written, expected);
+        last_err = Some(anyhow::anyhow!(
+            "分片 [{}..{}] 写入字节不足（{} / {}）",
+            start,
+            end,
+            written,
+            expected
+        ));
+        if attempt < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1) as u64)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1) as u64)).await;
     }
-    unreachable!()
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("分片 [{}..{}] 下载失败", start, end)))
 }
 
 /// 多线程分片下载：Range 分片 + 写后校验 + 进度聚合。
@@ -171,6 +197,9 @@ where
     let target = dir.join(file_name);
     let threads = threads.clamp(1, 16384) as u64;
     let chunk = total.div_ceil(threads);
+    // 所有分片共享一个 HTTP client（连接池复用）：避免每个分片各自新建 client 重新 TLS 握手，
+    // 高并发（如 128 线程）时明显降低握手失败率。
+    let client = build_client()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
 
     let mut handles = Vec::new();
@@ -184,8 +213,9 @@ where
         let url = url.to_string();
         let headers = headers.to_vec();
         let tx = tx.clone();
+        let client = client.clone();
         handles.push(tokio::spawn(async move {
-            download_part(&url, &headers, start, end, &part, tx).await
+            download_part(&client, &url, &headers, start, end, &part, tx).await
         }));
     }
     drop(tx);
@@ -197,6 +227,7 @@ where
             on_progress(Progress {
                 downloaded,
                 total: Some(total),
+                merging: false,
             });
         }
     };
@@ -208,9 +239,20 @@ where
             for i in 0..threads {
                 let _ = tokio::fs::remove_file(dir.join(format!(".{file_name}.part{i}"))).await;
             }
-            return Err(e);
+            // 兜底：分片重试后仍失败（网络波动/服务器限制），回退单流重下（从头）
+            eprintln!("[download] 分片下载失败，回退单流下载：{e:#}");
+            return fetch_to_file(url, file_name, dir, headers, on_progress)
+                .await
+                .context(format!("分片下载失败（{e:#}），回退单流下载也失败"));
         }
     }
+
+    // 分片全部下载完成 → 通知调用方进入「正在合成分片」阶段
+    on_progress(Progress {
+        downloaded: total,
+        total: Some(total),
+        merging: true,
+    });
 
     // 合并分片
     let mut out = tokio::fs::File::create(&target).await.context("create target")?;
@@ -227,8 +269,83 @@ where
     on_progress(Progress {
         downloaded: total,
         total: Some(total),
+        merging: false,
     });
     Ok(target)
+}
+
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 分片请求第一次返回 HTTP 500 → download_part 必须重试并成功（以前遇到错误直接 ? 返回 → 任务失败）。
+    #[tokio::test]
+    async fn download_part_retries_after_http_500() {
+        let payload: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let total = payload.len();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let c2 = counter.clone();
+        let payload2 = payload.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let n = c2.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let mut req = Vec::new();
+                loop {
+                    let read = sock.read(&mut buf).await.unwrap_or(0);
+                    if read == 0 { break; }
+                    req.extend_from_slice(&buf[..read]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                }
+                let text = String::from_utf8_lossy(&req).to_string();
+                if n == 0 {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = sock.shutdown().await;
+                    continue;
+                }
+                let mut start = 0usize;
+                let mut end = total - 1;
+                for line in text.lines() {
+                    if line.to_ascii_lowercase().starts_with("range:") {
+                        if let Some(v) = line.split('=').nth(1) {
+                            let mut it = v.trim().split('-');
+                            start = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                            end = it.next().and_then(|x| x.parse().ok()).unwrap_or(total - 1);
+                        }
+                    }
+                }
+                let end = end.min(total - 1);
+                let body = &payload2[start..=end];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    body.len(), start, end, total
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let client = build_client().unwrap();
+        let path = std::env::temp_dir().join("yunx-download-part-retry-test.bin");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let url = format!("http://{addr}/part.bin");
+        download_part(&client, &url, &[], 0, (total - 1) as u64, &path, tx)
+            .await
+            .expect("should retry after 500 and succeed");
+        assert_eq!(rx.recv().await, Some(total as u64));
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert!(counter.load(Ordering::SeqCst) >= 2, "must have retried");
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 #[cfg(test)]

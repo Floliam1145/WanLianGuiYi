@@ -376,7 +376,8 @@ export const EN = {
   "无法访问链接": "Cannot access link",
   "无法访问链接（": "Cannot access link (",
   "无法访问链接：": "Cannot access link: ",
-  "不是可下载的链接": "Not a downloadable link"
+  "不是可下载的链接": "Not a downloadable link",
+  "正在合成分片": "Merging chunks…"
 };
 
 /** 片段规则：带尾随空格 / 冒号 / "（" / "，共" 结尾，或英文值以空格结尾的 key */

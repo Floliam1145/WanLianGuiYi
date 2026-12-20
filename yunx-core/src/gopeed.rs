@@ -65,6 +65,24 @@ pub fn find_exe() -> Option<PathBuf> {
     None
 }
 
+/// 结束命令行带我们 storage 目录的残留 gopeed 进程（上次 app 被强杀留下的）。
+/// 只匹配 `yunx-rs\gopeed\storage` 的实例，不影响用户自己打开的 Gopeed 客户端。
+#[cfg(target_os = "windows")]
+fn cleanup_stale(storage: &std::path::Path) {
+    let needle = storage.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter \"Name='gopeed.exe'\" | Where-Object {{ $_.CommandLine -like '*{}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
+        needle
+    );
+    let mut cmd = Command::new("powershell");
+    hide_console(&mut cmd);
+    let _ = cmd.args(["-NoProfile", "-Command", &script]).output();
+    std::thread::sleep(Duration::from_millis(250));
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cleanup_stale(_storage: &std::path::Path) {}
+
 fn free_port() -> Result<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind probe port")?;
     Ok(listener.local_addr()?.port())
@@ -98,11 +116,14 @@ impl Gopeed {
     }
 
     /// 启动本机 Gopeed（随机端口 + 独立存储目录），等待 REST 就绪（最多约 30 秒）。
+    ///
+    /// 残留清理：上次 app 被强杀时 gopeed 子进程可能遗留并占着 storage 目录，
+    /// 新实例会一直起不来（REST 未就绪 → 「gopeed 启动失败」）。
+    /// 每次启动前先结束命令行带我们 storage 的旧 gopeed；未就绪时清掉重试一次。
     pub async fn start() -> Result<Gopeed> {
         let exe = find_exe().context(
             "本机没有 gopeed.exe：先装一个 Gopeed 或运行 Kotlin 版让它自动部署（~/.yunx-desktop/gopeed/）",
         )?;
-        let port = free_port()?;
         let storage = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
@@ -110,34 +131,46 @@ impl Gopeed {
             .join("gopeed")
             .join("storage");
         std::fs::create_dir_all(&storage).ok();
-        let mut cmd = Command::new(&exe);
-        #[cfg(target_os = "windows")]
-        hide_console(&mut cmd);
-        let child = cmd
-            .args([
-                "-A",
-                "127.0.0.1",
-                "-P",
-                &port.to_string(),
-                "-d",
-                &storage.to_string_lossy(),
-            ])
-            .current_dir(exe.parent().unwrap_or(std::path::Path::new(".")))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("启动 gopeed 失败：{}", exe.display()))?;
-        let client = Gopeed {
-            base_url: format!("http://127.0.0.1:{port}"),
-            child,
-        };
-        for _ in 0..75 {
-            if client.health().await.is_ok() {
-                return Ok(client);
+
+        let mut last_err: Option<anyhow::Error> = None;
+        for _attempt in 0..2 {
+            cleanup_stale(&storage);
+            let port = free_port()?;
+            let mut cmd = Command::new(&exe);
+            #[cfg(target_os = "windows")]
+            hide_console(&mut cmd);
+            let child = cmd
+                .args([
+                    "-A",
+                    "127.0.0.1",
+                    "-P",
+                    &port.to_string(),
+                    "-d",
+                    &storage.to_string_lossy(),
+                ])
+                .current_dir(exe.parent().unwrap_or(std::path::Path::new(".")))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("启动 gopeed 失败：{}", exe.display()))?;
+            let client = Gopeed {
+                base_url: format!("http://127.0.0.1:{port}"),
+                child,
+            };
+            for _ in 0..75 {
+                if client.health().await.is_ok() {
+                    return Ok(client);
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
             }
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            last_err = Some(anyhow::anyhow!(
+                "Gopeed REST 未就绪（端口 {port}）：引擎可能启动失败"
+            ));
+            // drop(client) → Drop 杀子进程；下一轮先 cleanup_stale 再重试
+            drop(client);
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        bail!("Gopeed REST 未就绪（端口 {port}）：引擎可能启动失败")
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("gopeed 启动失败")))
     }
 
     /// 连接测试：返回 Gopeed 版本号。
@@ -197,7 +230,9 @@ impl Gopeed {
             opts.insert("path".into(), json!(dir.to_string_lossy()));
         }
         if threads > 0 {
-            opts.insert("threads".into(), json!(threads.clamp(1, 16384)));
+            // gopeed 的 opts.threads 有效范围 1~256；用户把线程滑块调得很大（如 4096）时夹到 256，
+            // 避免 gopeed 内部起数千连接而异常/卡死。
+            opts.insert("threads".into(), json!(threads.clamp(1, 256)));
         }
         let body = json!({
             "req": { "url": url, "extra": { "method": "GET", "header": header_map } },

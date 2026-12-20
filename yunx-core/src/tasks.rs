@@ -96,6 +96,9 @@ pub struct Task {
     pub save_path: String,
     pub error: String,
     pub created_at: u64,
+    /// 运行阶段提示：空 = 普通；"merging" = 分片已下完、正在合成分片
+    #[serde(default)]
+    pub phase: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -339,6 +342,7 @@ impl TaskManager {
                     save_path: String::new(),
                     error: String::new(),
                     created_at: now_millis(),
+                    phase: String::new(),
                 },
                 save_dir,
                 threads: threads.clamp(1, 16384),
@@ -479,7 +483,7 @@ impl TaskManager {
     /// 下载进度上报（由下载器/引擎轮询调用）：更新 downloaded/total/速度，按 500ms 节流回调 + 落盘。
     ///
     /// 只有「任务仍处于本次运行（seq 匹配）且状态 running」时才写入，避免暂停/取消后的旧回调污染状态。
-    fn report_progress(&self, id: u64, seq: u64, downloaded: u64, total: u64) {
+    fn report_progress(&self, id: u64, seq: u64, downloaded: u64, total: u64, merging: bool) {
         let now = Instant::now();
         let mut emit_task = None;
         {
@@ -497,7 +501,13 @@ impl TaskManager {
                     }
                     rec.data.task.downloaded = downloaded;
                     rec.data.task.speed = rec.meter.sample(now, downloaded);
-                    if now.duration_since(rec.last_emit) >= Duration::from_millis(EMIT_INTERVAL_MS) {
+                    // 阶段变化（进入/离开「正在合成分片」）必须立刻 emit，不受节流影响
+                    let new_phase = if merging { "merging" } else { "" };
+                    let phase_changed = rec.data.task.phase != new_phase;
+                    rec.data.task.phase = new_phase.to_string();
+                    if phase_changed
+                        || now.duration_since(rec.last_emit) >= Duration::from_millis(EMIT_INTERVAL_MS)
+                    {
                         rec.last_emit = now;
                         emit_task = Some(rec.data.task.clone());
                         dirty = true;
@@ -648,6 +658,7 @@ fn pump(inner: &Arc<Inner>) {
                 rec.data.task.status = STATUS_RUNNING.to_string();
                 rec.data.task.speed = 0;
                 rec.data.task.error.clear();
+                rec.data.task.phase.clear();
                 rec.last_emit = Instant::now();
                 rec.meter = SpeedMeter::new();
             }
@@ -715,6 +726,7 @@ async fn drive(inner: Arc<Inner>, id: u64, seq: u64) {
                     rec.data.task.status = STATUS_ERROR.to_string();
                     rec.data.task.error = fail_msg.clone().unwrap_or_default();
                     rec.data.task.speed = 0;
+                    rec.data.task.phase.clear();
                     rec.last_emit = Instant::now();
                 }
                 persist(&inner.tasks_path, &st);
@@ -792,7 +804,7 @@ async fn builtin_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Resu
         &headers,
         threads,
         |progress| {
-            mgr.report_progress(id, seq, progress.downloaded, progress.total.unwrap_or(0));
+            mgr.report_progress(id, seq, progress.downloaded, progress.total.unwrap_or(0), progress.merging);
         },
     )
     .await;
@@ -857,7 +869,7 @@ async fn aria2_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Result
             .tell_status(&gid)
             .await
             .context("查询 aria2 任务状态失败")?;
-        mgr.report_progress(id, seq, status.completed, status.total);
+        mgr.report_progress(id, seq, status.completed, status.total, false);
         match status.status.as_str() {
             "complete" => break,
             "error" | "removed" => {
@@ -907,7 +919,7 @@ async fn gopeed_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Resul
             .tell_task(&external_id)
             .await
             .context("查询 gopeed 任务状态失败")?;
-        mgr.report_progress(id, seq, status.downloaded, status.total);
+        mgr.report_progress(id, seq, status.downloaded, status.total, false);
         match status.status.as_str() {
             "done" | "complete" | "finished" => break,
             "error" | "failed" => bail!("gopeed 任务失败（{}）", status.status),
@@ -960,7 +972,7 @@ async fn hls_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Result<P
         &rec.data.headers,
         concurrency,
         |downloaded, total| {
-            mgr.report_progress(id, seq, downloaded, total);
+            mgr.report_progress(id, seq, downloaded, total, false);
         },
     )
     .await;
@@ -1587,6 +1599,7 @@ mod tests {
 
     fn sample_task() -> Task {
         Task {
+            phase: String::new(),
             id: 1,
             name: "a.mp4".to_string(),
             url: "https://example.com/a.mp4".to_string(),
@@ -2052,6 +2065,7 @@ mod tests {
                 save_path: String::new(),
                 error: String::new(),
                 created_at: 1,
+                phase: String::new(),
             },
             save_dir: dir.join("out").to_string_lossy().into_owned(),
             threads: 2,
@@ -2076,6 +2090,56 @@ mod tests {
             assert!(Instant::now() < deadline, "同步上下文恢复超时：{task:?}");
             std::thread::sleep(Duration::from_millis(100));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 分片下载完成后必须发出 phase="merging" 的进度事件（前端显示「正在合成分片」）；
+    /// 完成（done）后 phase 清空。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merging_phase_is_emitted_before_done() {
+        let dir = temp_dir("merging-phase");
+        let tasks_path = dir.join("tasks.json");
+        let payload = test_payload(3 * 1024 * 1024 + 4321, 9);
+        let server = spawn_http_server(vec![TestRoute::new("/file.bin", payload.clone())]);
+        let manager = TaskManager::new_with_path(tasks_path.clone());
+
+        let events = Arc::new(Mutex::new(Vec::<Task>::new()));
+        {
+            let events = events.clone();
+            manager.set_progress_callback(Box::new(move |task| {
+                lock(&events).push(task.clone());
+            }));
+        }
+
+        let id = manager
+            .add(
+                format!("{server}/file.bin"),
+                "f.bin".to_string(),
+                vec![],
+                dir.join("out").to_string_lossy().into_owned(),
+                "builtin".to_string(),
+                2,
+            )
+            .await
+            .expect("add task");
+
+        for _ in 0..400 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if manager.list().iter().any(|t| t.id == id && t.status == STATUS_DONE) {
+                break;
+            }
+        }
+        let ev = lock(&events);
+        assert!(
+            ev.iter().any(|t| t.id == id && t.phase == "merging"),
+            "expected a progress event with phase=merging, got phases: {:?}",
+            ev.iter().map(|t| t.phase.clone()).collect::<Vec<_>>()
+        );
+        drop(ev);
+        let final_task = manager.list().into_iter().find(|t| t.id == id).expect("task exists");
+        assert_eq!(final_task.status, STATUS_DONE);
+        assert_eq!(final_task.phase, "", "phase must be cleared after done");
+        assert_eq!(final_task.downloaded, payload.len() as u64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

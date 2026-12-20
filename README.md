@@ -17,6 +17,9 @@ A Windows desktop app for parsing cloud-drive share links and downloading files 
 - **Multi-account**: multiple accounts per platform, switchable at any time; web sign-in, account/password sign-in, manual Cookie
 - **Drive browsing**: browse your personal drive after signing in, with breadcrumb navigation, file search, rename and delete
 - **Download engines**: Built-in chunked / Aria2 / Gopeed, with independent thread settings; HLS (m3u8) support
+- **Merge phase indicator**: after all chunks finish, the progress bar shows “Merging chunks…” while the parts are joined
+- **Resilient chunked downloads**: per-chunk retries (connection/TLS errors included), a shared HTTP connection pool, and automatic fallback to a single stream if chunks still fail
+- **Gopeed robustness**: leftover gopeed instances are cleaned before start, startup is retried once, and the thread setting is clamped to gopeed's 256 limit
 - **Quark no-save option**: get direct links without saving to your drive, or transfer-then-link with one-click fallback
 - **Auto-update**: check for updates inside the app and install with one click
 - **UI languages**: follows the system language automatically (Chinese / English)
