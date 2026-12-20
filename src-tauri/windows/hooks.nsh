@@ -14,6 +14,11 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; 安装完成（含静默 /S）后启动新版本。
+  ; 自动更新依赖它接管：1.0.0 的旧 update_apply 找不到新目录候选会直接退出；
+  ; 1.0.1 的 restart.cmd 是 UTF-8 无 BOM 批处理，在 CP936 下中文路径会乱码。
+  ; ExecShell 走宽字符 API，不受中文安装目录（%LOCALAPPDATA%\万链归一）影响。
+  ExecShell "open" "$INSTDIR\yunx-desktop.exe"
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

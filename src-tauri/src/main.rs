@@ -1222,37 +1222,13 @@ async fn update_apply(app: tauri::AppHandle, url: String) -> Result<(), String> 
     if !status.success() {
         return Err("安装包执行失败，请从发布页手动更新".into());
     }
-    // 找到安装后的新版本 exe 并启动（currentUser 安装到 %LOCALAPPDATA%\<productName>）
-    let local_app = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
-    let candidates = [
-        local_app.as_ref().map(|p| p.join("万链归一").join("yunx-desktop.exe")),
-        local_app.as_ref().map(|p| p.join("万链归一").join("YunXi.exe")),
-        local_app.as_ref().map(|p| p.join("YunXi").join("yunx-desktop.exe")),
-        local_app.as_ref().map(|p| p.join("YunXi").join("YunXi.exe")),
-        std::env::current_exe().ok(),
-    ];
-    let new_exe = candidates
-        .into_iter()
-        .flatten()
-        .find(|c| c.is_file())
-        .ok_or("找不到安装后的程序文件")?;
-    // 延迟启动脚本：等当前进程退出后再启动新版本，避免文件占用/竞态
-    let script = tmp_dir.join("restart.cmd");
-    let _ = std::fs::write(
-        &script,
-        format!(
-            "@echo off\r\ntimeout /t 2 /nobreak >nul\r\nstart \"\" \"{}\"\r\ndel /f /q \"%~f0\"\r\n",
-            new_exe.display()
-        ),
-    );
-    let mut cmd = std::process::Command::new("cmd");
-    #[cfg(target_os = "windows")]
-    no_window(&mut cmd);
-    let _ = cmd.args(["/c", script.to_string_lossy().as_ref()]).spawn();
+    // 安装完成后由 NSIS 的 NSIS_HOOK_POSTINSTALL 用 ExecShell（宽字符 API）启动新版本：
+    // 1) 1.0.0 的旧 update_apply 只会找 %LOCALAPPDATA%\YunXi 候选，新目录找不到就不会启动新版；
+    // 2) 1.0.1 用 UTF-8 无 BOM 的 restart.cmd 启动中文路径，在 CP936 下会乱码；
+    // 由安装器启动后，这里不再用 cmd 脚本 / 不再重复 spawn（避免双开），只退出当前进程。
     let _ = std::fs::remove_file(&setup);
-    // 稍等脚本就绪后退出当前进程
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    app.exit(0);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+        app.exit(0);
     Ok(())
 }
 
