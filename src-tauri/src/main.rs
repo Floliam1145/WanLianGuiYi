@@ -1498,6 +1498,20 @@ fn migrate_legacy_brand() {
 
     // 旧安装目录 %LOCALAPPDATA%\YunXi（productName 为 YunXi 时的 currentUser 安装位置）
     let old_dir = local.join("YunXi");
+    // 升级过程中旧的 1.0.0 进程可能仍在运行（旧 exe 被占用/被改名成 .old；旧 update_apply 找不到候选
+    // 会 Err 提前返回、窗口不退出）。先结束路径在旧目录下的 yunx-desktop 进程，再清理旧目录。
+    if old_dir.is_dir() {
+        let mut ps = std::process::Command::new("powershell");
+        no_window(&mut ps);
+        let _ = ps
+            .args([
+                "-NoProfile",
+                "-Command",
+                r#"Get-Process yunx-desktop -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\YunXi\*' } | Stop-Process -Force -ErrorAction SilentlyContinue"#,
+            ])
+            .output();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
     if old_dir.is_dir() && std::fs::remove_dir_all(&old_dir).is_ok() {
         removed = true;
         eprintln!("[migrate] removed legacy install dir: {}", old_dir.display());
