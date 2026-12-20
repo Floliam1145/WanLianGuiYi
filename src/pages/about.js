@@ -35,9 +35,8 @@ function button(label, cls, onClick) {
 }
 
 function errText(err) {
-  if (!err) return '未知错误';
-  if (typeof err === 'string') return err;
-  return err.message || String(err);
+  const raw = !err ? '未知错误' : typeof err === 'string' ? err : (err.message || String(err));
+  return window.__YunxI18n ? window.__YunxI18n.localizeMessage(raw) : raw;
 }
 
 function toast(message, type = 'info') {

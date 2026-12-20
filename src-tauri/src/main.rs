@@ -1500,7 +1500,73 @@ fn ensure_webview2() -> bool {
     }
 }
 
+/// 旧品牌「YunXi」迁移（幂等）：清理旧安装目录、快捷方式、卸载注册表项与旧 WebView2 缓存。
+/// 新安装包的 NSIS 钩子（windows/hooks.nsh）也会做同样清理，双保险。
+fn migrate_legacy_brand() {
+    let Some(local) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let mut removed = false;
+
+    // 旧安装目录 %LOCALAPPDATA%\YunXi（productName 为 YunXi 时的 currentUser 安装位置）
+    let old_dir = local.join("YunXi");
+    if old_dir.is_dir() && std::fs::remove_dir_all(&old_dir).is_ok() {
+        removed = true;
+        eprintln!("[migrate] removed legacy install dir: {}", old_dir.display());
+    }
+
+    // 旧快捷方式（桌面 / 开始菜单）
+    let shortcuts = [
+        std::env::var_os("USERPROFILE")
+            .map(|h| std::path::PathBuf::from(h).join("Desktop").join("YunXi.lnk")),
+        std::env::var_os("APPDATA").map(|a| {
+            std::path::PathBuf::from(a)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("YunXi.lnk")
+        }),
+    ];
+    for lnk in shortcuts.into_iter().flatten() {
+        if lnk.is_file() && std::fs::remove_file(&lnk).is_ok() {
+            removed = true;
+            eprintln!("[migrate] removed legacy shortcut: {}", lnk.display());
+        }
+    }
+
+    // 旧卸载注册表项（不存在时 reg 返回非零，忽略）
+    let mut cmd = std::process::Command::new("reg");
+    no_window(&mut cmd);
+    if let Ok(out) = cmd
+        .args([
+            "delete",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\YunXi",
+            "/f",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            removed = true;
+            eprintln!("[migrate] removed legacy uninstall registry key");
+        }
+    }
+
+    // 旧 identifier 的 WebView2 缓存目录（纯缓存，可安全删除）
+    let old_webview = local.join("com.yunx.desktop.rs");
+    if old_webview.is_dir() && std::fs::remove_dir_all(&old_webview).is_ok() {
+        removed = true;
+        eprintln!("[migrate] removed legacy WebView2 cache: {}", old_webview.display());
+    }
+
+    if removed {
+        eprintln!("[migrate] legacy YunXi brand leftovers cleaned");
+    }
+}
+
 fn main() {
+    // 旧品牌迁移：清理旧 YunXi 安装残留（幂等；新版 NSIS 安装钩子也会做同样清理）
+    migrate_legacy_brand();
     // 首次启动自动检测 WebView2 运行环境：缺失则提示并自动安装（必须在 Tauri 初始化前）
     let _ = ensure_webview2();
     // WebView2 兼容参数（必须在 WebView 初始化前设置）：
@@ -1544,6 +1610,7 @@ fn main() {
                     let _ = win.set_focus();
                 }
             }
+
 
 
 

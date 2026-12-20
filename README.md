@@ -30,6 +30,14 @@ Get the latest release from [Releases](https://github.com/Floliam1145/YunXi-Desk
 
 Requires Windows 10 / 11 (x64). On first launch the app detects WebView2 and installs it automatically if missing.
 
+## Upgrading from YunXi 1.0.0
+
+WanLianGuiYi 1.0.1 is the first release under the new name. If you are still on YunXi 1.0.0:
+
+- **In-app**: Settings → About & updates → Check for updates offers v1.0.1. After installation the legacy `YunXi` install folder, shortcuts and uninstall entry are removed automatically.
+- **Manual**: run the new installer — it removes the legacy `YunXi` leftovers during setup and installs to `%LOCALAPPDATA%\万链归一`.
+- Your data (`%LOCALAPPDATA%\yunx-rs`: accounts, tasks, settings) is kept; settings files from older versions remain compatible.
+
 ## Tech stack
 
 - Rust + [Tauri](https://tauri.app/) 2

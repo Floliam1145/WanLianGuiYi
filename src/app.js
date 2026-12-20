@@ -1,4 +1,4 @@
-import { initI18n } from './i18n.js';
+import { initI18n, localizeMessage } from './i18n.js';
 /* ============================================================================
  * 云析 · 前端应用（原生 ES Module，无框架 / 无构建步骤）
  * ----------------------------------------------------------------------------
@@ -133,14 +133,18 @@ function esc(value) {
 
 /** 把任意异常/后端错误统一成可读文本 */
 function errorText(err) {
-  if (err === undefined || err === null) return '未知错误';
-  if (typeof err === 'string') return err;
-  if (typeof err.message === 'string' && err.message) return err.message;
-  try {
-    return JSON.stringify(err);
-  } catch (_) {
-    return String(err);
+  if (err === undefined || err === null) return localizeMessage('未知错误');
+  let raw;
+  if (typeof err === 'string') raw = err;
+  else if (typeof err.message === 'string' && err.message) raw = err.message;
+  else {
+    try {
+      raw = JSON.stringify(err);
+    } catch (_) {
+      raw = String(err);
+    }
   }
+  return localizeMessage(raw);
 }
 
 function num(value, fallback = 0) {

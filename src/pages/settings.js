@@ -64,7 +64,8 @@ const SETTINGS = (() => {
   }
   function errText(err) {
     const raw = err && err.message ? err.message : String(err || '');
-    return raw.replace(/^Error:\s*/, '').trim() || '未知错误';
+    const text = raw.replace(/^Error:\s*/, '').trim() || '未知错误';
+    return window.__YunxI18n ? window.__YunxI18n.localizeMessage(text) : text;
   }
   function toast(msg, type = 'info', ms) {
     if (ui && ui.toast) ui.toast(msg, type, ms || 2600);

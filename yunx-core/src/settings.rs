@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     /// 主题色（Material 3 primary）
     pub theme_color: String,
@@ -67,11 +68,25 @@ pub fn settings_path() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Settings {
-        let path = settings_path();
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
-            .unwrap_or_default()
+        Self::load_from(&settings_path())
+    }
+
+    /// 从指定路径读取（含向后兼容）：
+    /// - 缺字段：由结构级 `#[serde(default)]` 用默认值补齐（旧版本 settings.json 不丢已有设置）
+    /// - 完全无法解析（文件损坏）：先把原文件备份为 `settings.json.bak`，再回退默认值，
+    ///   避免下一次保存把用户的原始文件静默覆盖。
+    pub fn load_from(path: &std::path::Path) -> Settings {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Settings::default();
+        };
+        match serde_json::from_str::<Settings>(&text) {
+            Ok(settings) => settings,
+            Err(_) => {
+                let backup = path.with_extension("json.bak");
+                let _ = std::fs::copy(path, &backup);
+                Settings::default()
+            }
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -135,5 +150,70 @@ impl Settings {
         }
         let _ = self.save();
         self.clone()
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+
+    /// 旧版 settings.json（本次多语言改造前）缺少 language / threads_builtin / etc. 字段：
+    /// 结构级 serde(default) 必须能补齐缺字段并保留原有用户设置，不能被整份重置。
+    #[test]
+    fn old_settings_without_new_fields_keep_values() {
+        let dir = std::env::temp_dir().join("yunx-settings-compat-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r##"{
+  "theme_color": "#FF0000",
+  "theme": "light",
+  "engine": "aria2",
+  "threads": 64,
+  "save_dir": "D:\\Downloads",
+  "mirror_prefix": "https://mirror.example/",
+  "github_token": "ghp_secret",
+  "window_width": 600.0,
+  "window_height": 800.0,
+  "quark_no_save_download": true,
+  "threads_builtin": 32,
+  "threads_aria2": 8,
+  "threads_gopeed": 24
+}"##,
+        )
+        .unwrap();
+        let s = Settings::load_from(&path);
+        assert_eq!(s.theme_color, "#FF0000");
+        assert_eq!(s.theme, "light");
+        assert_eq!(s.engine, "aria2");
+        assert_eq!(s.threads, 64);
+        assert_eq!(s.save_dir, "D:\\Downloads");
+        assert_eq!(s.mirror_prefix, "https://mirror.example/");
+        assert_eq!(s.github_token, "ghp_secret");
+        assert_eq!(s.window_width, 600.0);
+        assert_eq!(s.quark_no_save_download, true);
+        assert_eq!(s.threads_builtin, 32);
+        assert_eq!(s.threads_aria2, 8);
+        assert_eq!(s.threads_gopeed, 24);
+        // 新字段缺省 → 默认值
+        assert_eq!(s.language, "auto");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 完全损坏的 settings.json：先备份 .bak（不静默丢原文件），再回退默认。
+    #[test]
+    fn corrupt_settings_backed_up_and_defaulted() {
+        let dir = std::env::temp_dir().join("yunx-settings-corrupt-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{ not valid json !!!").unwrap();
+        let s = Settings::load_from(&path);
+        assert_eq!(s.engine, "builtin");
+        assert!(path.with_extension("json.bak").is_file(), "原始损坏文件应备份为 .bak");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("json.bak"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

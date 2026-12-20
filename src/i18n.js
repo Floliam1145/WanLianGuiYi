@@ -1,11 +1,11 @@
 /**
  * 万链归一 · 多语言（i18n）
  *
- * 方案：运行时 DOM 翻译。中文原文即 key；英文模式下自动把界面里的中文文本节点与
- * 常见属性（title/placeholder/aria-label/alt）替换为英文，并用 MutationObserver 覆盖
- * 后续动态渲染的内容。无需改动各页面渲染代码。
+ * 运行时 DOM 翻译：中文原文即 key；英文模式下把界面的中文文本节点与常见属性
+ * （title/placeholder/aria-label/alt）替换为英文，并用 MutationObserver 覆盖动态渲染内容。
+ * 支持完整匹配、片段替换（长 key 优先）、数字单位拼接、后缀与中文标点兜底。
  *
- * 语言选择：settings.language = 'auto'（跟随系统）| 'zh' | 'en'
+ * 语言：settings.language = 'auto'（跟随系统）| 'zh' | 'en'
  */
 
 /** 英文词典：中文原文 → 英文 */
@@ -347,11 +347,52 @@ export const EN = {
   "万链归一 以 GNU Affero 通用公共许可证第 3 版（AGPL-3.0）开源发布，移植并重写自 CYQawa/YunX（Android，AGPL-3.0）。本版本为第三方维护的桌面重写版，非原项目官方发布，上游代码版权归原作者所有。你可以自由使用、修改和分发本程序，但修改后的程序在通过网络提供服务时，也必须以 AGPL-3.0 公开源代码。": "WanLianGuiYi is released under the GNU Affero General Public License v3 (AGPL-3.0), ported and rewritten from CYQawa/YunX (Android, AGPL-3.0). This is a third-party maintained desktop rewrite, not an official release of the original project; upstream code copyright belongs to the original authors. You may use, modify and redistribute this program, but modified versions serving over a network must also release their source under AGPL-3.0.",
   "所有网盘账号凭证、下载任务与设置都只保存在本机，不会上传到任何服务器。登录窗口里的账号密码直接提交给对应网盘官方页面，本程序不读取、不保存明文密码。": "All drive credentials, tasks and settings stay on this device and are never uploaded. Passwords are submitted directly to the official drive login page; this app never reads or stores plaintext passwords.",
   "本程序仅供个人学习与技术交流使用。请遵守各网盘平台的服务条款与当地法律法规，并自行承担使用风险；请勿用于任何侵犯他人权益的用途。": "This app is for personal study and technical exchange only. Follow each platform's terms of service and local laws, and use at your own risk. Do not use it to infringe others' rights.",
-  "版本 v": "Version v"
+  "版本 v": "Version v",
+  "少": "Less",
+  "多": "More",
+  "准备下载…": "Preparing download…",
+  "已是最新版本": "Already up to date",
+  "已是最新版本（": "Already up to date (",
+  "发现新版本 ": "New version available: ",
+  "当前版本 ": "Current version ",
+  "最新版本 ": "Latest version ",
+  "解析成功，共 ": "Resolved, ",
+  "最小化": "Minimize",
+  "最大化 / 还原": "Maximize / Restore",
+  "主导航": "Main navigation",
+  "更新说明": "Release notes",
+  "下载大小": "Download size",
+  "校验值": "SHA-256",
+  "复制校验值": "Copy SHA-256",
+  "构建来源": "Build source",
+  "版本 ": "Version ",
+  "最大化或还原": "Maximize or restore"
 };
 
-const PREFIXES = [];
-const SUFFIXES = [];
+/** 片段规则：带尾随空格 / 冒号 / "（" / "，共" 结尾，或英文值以空格结尾的 key */
+const SEGMENT_KEYS = Object.keys(EN).filter((k) => {
+  if (k.length < 2) return false;
+  if (EN[k] === undefined) return false;
+  return (
+    /[：:，]$/.test(k) ||
+    /[：:，] $/.test(k) ||
+    k.endsWith(' ') ||
+    k.endsWith('（') ||
+    k.endsWith('，共') ||
+    String(EN[k]).endsWith(' ')
+  );
+});
+const SEGMENTS = SEGMENT_KEYS
+  .map((k) => [k, EN[k]])
+  .sort((a, b) => b[0].length - a[0].length);
+
+/** 后缀（"· 根目录" / "↑ 上级" 等） */
+const SUFFIXES = Object.keys(EN)
+  .filter((k) => k.startsWith('· ') || k.startsWith('↑ '))
+  .map((k) => [k, EN[k]])
+  .sort((a, b) => b[0].length - a[0].length);
+
+/** 数字/单位拼接 + 中文标点兜底 */
 const INFIXES = [
   [' 分钟前', ' min ago'],
   [' 小时前', ' h ago'],
@@ -363,25 +404,14 @@ const INFIXES = [
   [' 张）', ' images)'],
   ['共 ', 'Total '],
   [' 线程', ' threads'],
-  ['版本 ', 'Version '],
-  ['已结束 ·', 'Finished ·'],
-  ['进行中 ·', 'Active ·'],
-  ['已识别为 ', 'Detected as '],
-  ['已保存到 ', 'Saved to '],
-  ['已加入下载队列：', 'Added to download queue: '],
-  ['已删除：', 'Deleted: '],
-  ['网页登录 - ', 'Web sign-in - '],
+  ['（', '('],
+  ['）', ')'],
+  ['，', ', '],
+  ['：', ': '],
+  ['；', '; '],
+  ['！', '!'],
+  ['？', '?'],
 ];
-
-for (const key of Object.keys(EN)) {
-  if (key.endsWith('：') || key.endsWith(': ')) {
-    PREFIXES.push([key.replace(/[:：]\s*$/, ''), EN[key]]);
-  } else if (key.startsWith('· ') || key.startsWith('↑ ')) {
-    SUFFIXES.push([key, EN[key]]);
-  }
-}
-// 最长前缀优先
-PREFIXES.sort((a, b) => b[0].length - a[0].length);
 
 let current = 'zh';
 let observer = null;
@@ -452,24 +482,30 @@ export function translateString(raw) {
   const trimmed = raw.trim();
   if (!trimmed || !/[\u4e00-\u9fff]/.test(trimmed)) return raw;
   if (EN[trimmed] !== undefined) return raw.replace(trimmed, EN[trimmed]);
-  // 前缀（"下载失败：xxx" 等）
-  for (const [zh, en] of PREFIXES) {
-    if (trimmed.startsWith(zh)) {
-      const rest = trimmed.slice(zh.length).replace(/^[:：]?\s*/, '');
-      return raw.replace(trimmed, en + rest);
-    }
-  }
-  // 后缀（"· 根目录" 等）
-  for (const [zh, en] of SUFFIXES) {
-    if (trimmed.endsWith(zh)) return raw.replace(trimmed, trimmed.slice(0, trimmed.length - zh.length) + en);
-  }
-  // 中缀（数字/单位拼接）
   let out = trimmed;
+  // 1) 片段替换（长 key 优先）："发现新版本 " / "当前版本 " / "解析成功，共 " / "下载失败：" ...
+  for (const [zh, en] of SEGMENTS) {
+    if (!out.includes(zh)) continue;
+    let e = en.replace(/\s+$/, '');
+    if (zh.endsWith(' ') || /[：:]$/.test(zh)) e += ' ';
+    out = out.split(zh).join(e);
+  }
+  // 2) 数字/单位拼接 + 标点兜底
   for (const [zh, en] of INFIXES) {
     if (out.includes(zh)) out = out.split(zh).join(en);
   }
+  // 3) 后缀
+  for (const [zh, en] of SUFFIXES) {
+    if (out.endsWith(zh)) out = out.slice(0, out.length - zh.length) + en;
+  }
   if (out !== trimmed) return raw.replace(trimmed, out);
   return raw;
+}
+
+/** 本地化后端/错误消息（英文模式下应用词典与片段规则；中文模式原样返回） */
+export function localizeMessage(msg) {
+  if (current !== 'en') return String(msg);
+  return translateString(String(msg));
 }
 
 export function translateAttrs(el) {
@@ -502,10 +538,8 @@ export function translateTree(root) {
       n = walker.nextNode();
     }
   } catch (_) {}
-  // 处理 <option> 等 value 为中文的情况不涉及
 }
 
-// 兼容：全局暴露（供非模块脚本/调试使用）
 if (typeof window !== 'undefined') {
-  window.__YunxI18n = { EN, initI18n, resolveLang, translateTree, translateString, currentLang };
+  window.__YunxI18n = { EN, initI18n, resolveLang, translateTree, translateString, localizeMessage, currentLang };
 }
