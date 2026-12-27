@@ -625,7 +625,22 @@ pub async fn run_download(mgr: &TaskManager, id: u64) -> Result<PathBuf> {
             Err(e) => return Err(e),
         },
         // builtin / 未知引擎（normalize 已兜底，这里再兜一次）
-        _ => builtin_transfer(mgr, &rec, seq).await?,
+        _ => match builtin_transfer(mgr, &rec, seq).await {
+            Ok(path) => path,
+            Err(e) => {
+                // 夸克 CDN 会对内置下载的 HTTP 客户端特征回 HTTP 412（Precondition Failed），
+                // 而 aria2 的请求能正常通过（实测）。遇到 412 自动改用 aria2 重试一次。
+                let msg = format!("{e:#}");
+                if msg.contains("HTTP 412") || msg.contains("412 Precondition Failed") {
+                    eprintln!("[tasks] 任务 {id}：内置下载遇到 HTTP 412，改用 aria2 重试");
+                    aria2_transfer(mgr, &rec, seq).await.map_err(|e2| {
+                        anyhow!("{e:#}；自动改用 aria2 重试也失败：{e2:#}")
+                    })?
+                } else {
+                    return Err(e);
+                }
+            }
+        },
     };
     mgr.finish_ok(id, seq, &path);
     Ok(path)

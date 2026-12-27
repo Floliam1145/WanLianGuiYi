@@ -65,7 +65,7 @@ npx @tauri-apps/cli@2 build
 
 ## FAQ
 
-**Quark downloads fail with HTTP 412** — Quark's CDN applies risk control to direct links (IP/ASN-level or TLS-fingerprint based); the same URL/headers can return `412 Precondition Failed` from some networks. Try another network or retry later.
+**Quark downloads fail with HTTP 412** — Quark's CDN may answer `412 Precondition Failed` to the built-in engine's HTTP client. When that happens the task automatically retries with **Aria2** (if installed) and completes; you can also set Settings → Download engine to Aria2 manually.
 
 This app is **not code-signed**, so Windows SmartScreen may warn "Windows protected your PC":
 click "More info" → "Run anyway".
