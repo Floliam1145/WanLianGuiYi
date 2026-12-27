@@ -1592,12 +1592,13 @@ function onDownloadProgress(payload) {
 }
 
 /**
- * 「获取下载链接」进度对话框：loading → 成功确认 / 失败重试（夸克转存失败可改用免转存）。
- * 返回 { url, name, size, noSave } 或 null（取消）。
+ * 通用「获取下载链接」确认对话框：loading → 展示直链 + 是否下载（复制 / 取消 / 开始下载）→ 失败可重试。
+ * fetch(forceNoSave) 返回 { url, name?, size?, noSave?, headers? }；返回 null 表示用户取消。
  */
-function prepareLinkDialog(file, index) {
+function linkDialog({ fileName, size, fetch }) {
   return new Promise((resolve) => {
-    const fileName = String(file.file_name || '');
+    const fileNameStr = String(fileName || '');
+    const fileSize = Number(size) || 0;
     const overlay = el('div', 'dialog-overlay');
     const box = el('div', 'dialog');
     box.append(el('div', 'dialog-title', '获取下载链接'));
@@ -1650,7 +1651,7 @@ function prepareLinkDialog(file, index) {
       status.hidden = false;
       status.textContent = '正在获取下载链接…';
       status.classList.add('loading');
-      detail.textContent = fileName + (file.size ? ' · ' + fmtSize(file.size) : '');
+      detail.textContent = fileNameStr + (fileSize ? ' · ' + fmtSize(fileSize) : '');
       err.hidden = true;
       linkWrap.hidden = true;
       linkText.value = '';
@@ -1661,9 +1662,8 @@ function prepareLinkDialog(file, index) {
       // 成功：隐藏「已获取下载链接」状态行（标题已说明），只留文件信息 + 链接 + 是否下载
       status.hidden = true;
       status.classList.remove('loading');
-      detail.textContent = (result.name || fileName) + (result.size ? ' · ' + fmtSize(result.size) : '') + (result.noSave ? ' · 免转存' : '');
+      detail.textContent = (result.name || fileNameStr) + (result.size ? ' · ' + fmtSize(result.size) : '') + (result.noSave ? ' · 免转存' : '');
       err.hidden = true;
-      // 展示下载直链，询问是否下载
       linkWrap.hidden = false;
       linkText.value = String(result.url || '');
       ask.hidden = false;
@@ -1695,19 +1695,7 @@ function prepareLinkDialog(file, index) {
       forceNoSave = noSave;
       showLoading();
       try {
-        let result;
-        if (resolveState.direct) {
-          // 普通链接：解析时已拿到直链 → 直接展示链接并确认是否下载
-          result = { url: String(file.fid || ''), name: String(file.file_name || ''), size: num(file.size), noSave: false };
-        } else {
-          result = await invoke('pan_prepare_link', {
-            shareUrl: currentShareUrl(),
-            cookie: '',
-            pdirFid: currentDirFid(),
-            fileIndex: index,
-            forceNoSave,
-          });
-        }
+        const result = await fetch(forceNoSave);
         showReady(result || {});
       } catch (e) {
         // 后端失败时可能返回 JSON 字符串 { message, canRetryNoSave }
@@ -1722,6 +1710,23 @@ function prepareLinkDialog(file, index) {
       }
     }
     runFetch(false);
+  });
+}
+
+/** 网盘分享文件：取链对话框（夸克转存失败可改用免转存）。 */
+function prepareLinkDialog(file, index) {
+  const fileName = String(file.file_name || '');
+  return linkDialog({
+    fileName,
+    size: file.size,
+    fetch: (noSave) =>
+      invoke('pan_prepare_link', {
+        shareUrl: currentShareUrl(),
+        cookie: '',
+        pdirFid: currentDirFid(),
+        fileIndex: index,
+        forceNoSave: noSave,
+      }),
   });
 }
 
@@ -2145,6 +2150,7 @@ const Yunx = {
   fmtSize,
   fmtSpeed,
   escapeHtml: esc,
+  linkConfirmDialog: linkDialog,
 };
 
 window.Yunx = Yunx;

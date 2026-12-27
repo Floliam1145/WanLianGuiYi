@@ -9,7 +9,7 @@
 'use strict';
 
 const ACCOUNTS = (() => {
-  const { invoke, router, ui, state } = window.Yunx;
+  const { invoke, router, ui, state, linkConfirmDialog } = window.Yunx;
 
   /** 平台品牌色与徽标文字（网盘图标） */
   /** 平台品牌 logo（取自原版 resources/logos，200x200 PNG） */
@@ -262,12 +262,28 @@ const ACCOUNTS = (() => {
   }
 
   async function downloadFile(file) {
+    const name = String(file.file_name || '未命名');
+    // 与解析页一致：先弹「获取下载链接」对话框 → 展示直链 → 是否下载 → 再入队
+    const prepared = await linkConfirmDialog({
+      fileName: name,
+      size: Number(file.size || 0),
+      fetch: async () => {
+        const r = await invoke('cloud_download_link', { platform: view.selected, fid: String(file.fid) });
+        return {
+          url: String((r && r.url) || ''),
+          name: (r && r.name) || name,
+          size: Number((r && r.size) || file.size || 0),
+          headers: Array.isArray(r && r.headers) ? r.headers : [],
+          noSave: false,
+        };
+      },
+    });
+    if (!prepared || !prepared.url) return;
     try {
-      const name = String(file.file_name || '未命名');
-      await invoke('cloud_download', {
-        platform: view.selected,
-        fid: String(file.fid),
+      await invoke('task_add', {
+        url: prepared.url,
         fileName: name,
+        headers: prepared.headers || [],
         saveDir: String(settings().save_dir || ''),
         engine: String(settings().engine || 'builtin'),
         threads: Number(settings().threads || 8),

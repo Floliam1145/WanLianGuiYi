@@ -494,6 +494,21 @@ async fn cloud_download(
         .map_err(|e| e.to_string())
 }
 
+/// 个人盘文件取直链（不立即下载）：供「获取下载链接」确认对话框展示链接；确认后前端调 task_add。
+#[tauri::command]
+async fn cloud_download_link(
+    accounts: tauri::State<'_, Arc<yunx_core::accounts::AccountStore>>,
+    platform: String,
+    fid: String,
+) -> Result<serde_json::Value, String> {
+    let cookie = accounts.to_cookie(&platform);
+    let url = yunx_core::cloud::download_link(&platform, &cookie, &fid)
+        .await
+        .map_err(|e| e.to_string())?;
+    let headers = download_headers(&platform, &cookie);
+    Ok(serde_json::json!({ "url": url, "headers": headers }))
+}
+
 #[tauri::command]
 async fn cloud_delete(
     accounts: tauri::State<'_, Arc<yunx_core::accounts::AccountStore>>,
@@ -1634,6 +1649,10 @@ fn main() {
 
 
 
+
+
+
+
             // 主窗口尺寸变化时：内嵌登录视图跟随 + 记忆尺寸（防抖）
             if let Some(main_win) = app.get_window("main") {
                 let handle = app.handle().clone();
@@ -1770,6 +1789,7 @@ fn main() {
             cloud_platforms,
             cloud_list,
             cloud_download,
+            cloud_download_link,
             cloud_delete,
             cloud_rename,
             accounts_list,
