@@ -371,9 +371,22 @@ impl TaskManager {
         }
     }
 
-    /// 取消：中断下载，状态改为 canceled（已下载的临时分片保留，删除任务时再清）。
+    /// 取消：中断下载，状态改为 canceled；稍后清理本次的临时分片目录（取消后不再续传，残留只会占盘）。
     pub fn cancel(&self, id: u64) {
         if self.transition(id, Action::Cancel, true) {
+            let staging = {
+                let st = lock(&self.inner.state);
+                st.tasks
+                    .get(&id)
+                    .map(|r| staging_path(id, &save_dir_path(&r.data.save_dir)))
+            };
+            if let Some(path) = staging {
+                // abort 是异步生效的：稍等分片任务退出（JoinSet abort_all）再删目录
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let _ = std::fs::remove_dir_all(&path);
+                });
+            }
             self.pump();
         }
     }

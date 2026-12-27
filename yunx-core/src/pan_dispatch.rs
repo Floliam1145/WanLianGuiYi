@@ -168,6 +168,15 @@ pub async fn list(url: &str, cookie: &str, pdir_fid: &str) -> Result<Vec<PanFile
 
 /// 转存取链（夸克专用）：建临时目录 → 转存 → 等任务 → 个人盘取链。
 /// 返回 (文件, 直链, 临时目录 fid 用于下载后清理)。
+/// 「取消下载后再下载同一文件」的转存结果缓存：key = 分享链接 + pdir_fid + 文件序号 → 个人盘 fid。
+/// 再次下载时直接用该 fid 取链（personal_download_link），不必重新建临时目录 + 转存 + 等待。
+type QuarkSaveCache = std::sync::Mutex<std::collections::HashMap<String, String>>;
+static QUARK_SAVE_CACHE: std::sync::OnceLock<QuarkSaveCache> = std::sync::OnceLock::new();
+
+fn quark_save_cache() -> &'static QuarkSaveCache {
+    QUARK_SAVE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 pub async fn quark_share_link_with_save(
     url: &str,
     cookie: &str,
@@ -186,6 +195,21 @@ pub async fn quark_share_link_with_save(
     if file.dir {
         bail!("这是目录，请点进目录后选择文件");
     }
+    let cache_key = format!("{}\n{}\n{}", url.trim(), pdir_fid, index);
+    // 1) 之前转存过（例如取消下载后再次下载）：直接复用已转存的 fid 取链，快得多
+    let cached_fid = quark_save_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&cache_key).cloned());
+    if let Some(fid) = cached_fid {
+        if let Ok(link) = crate::quark::personal_download_link(&fid, cookie).await {
+            return Ok((file, link, None));
+        }
+        // fid 已失效（用户删了文件等）→ 丢掉缓存，走完整转存
+        if let Ok(mut m) = quark_save_cache().lock() {
+            m.remove(&cache_key);
+        }
+    }
     let dir_name = format!(
         "tr_{}",
         std::time::SystemTime::now()
@@ -203,6 +227,12 @@ pub async fn quark_share_link_with_save(
     }
     .ok_or_else(|| anyhow::anyhow!("转存后找不到文件（可能转存失败）"))?;
     let link = crate::quark::personal_download_link(&saved_fid, cookie).await?;
+    if let Ok(mut m) = quark_save_cache().lock() {
+        if m.len() > 64 {
+            m.clear();
+        }
+        m.insert(cache_key, saved_fid.clone());
+    }
     Ok((file, link, Some(temp_fid)))
 }
 

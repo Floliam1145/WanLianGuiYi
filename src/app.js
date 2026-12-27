@@ -1570,6 +1570,10 @@ function syncJobFromTask(task) {
   } else if (st === 'paused') {
     job.active = false;
     paintJob(name);
+  } else if (st === 'canceled') {
+    // 取消后清掉行内 job：恢复文件行的「下载」按钮，用户可以再次下载同一文件
+    dlJobs.delete(name);
+    if (findFileRow(name)) paintJob(name);
   } else {
     job.active = true;
     paintJob(name);

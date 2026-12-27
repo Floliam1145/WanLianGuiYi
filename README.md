@@ -20,6 +20,8 @@ A Windows desktop app for parsing cloud-drive share links and downloading files 
 - **Merge phase indicator**: after all chunks finish, the progress bar shows “Merging chunks…” while the parts are joined
 - **Resilient chunked downloads**: per-chunk retries (connection/TLS errors included), a shared HTTP connection pool, and automatic fallback to a single stream if chunks still fail
 - **Gopeed robustness**: leftover gopeed instances are cleaned before start, startup is retried once, and the thread setting is clamped to gopeed's 256 limit
+- **Cancel = real stop**: cancelling a task aborts all chunk workers immediately and clears its temp chunk folder; the file row's Download button is available again right away
+- **Quark transfer reuse**: re-downloading the same shared file reuses the already-transferred copy (direct link only), so it starts quickly instead of waiting for another transfer
 - **Quark no-save option**: get direct links without saving to your drive, or transfer-then-link with one-click fallback
 - **Auto-update**: check for updates inside the app and install with one click
 - **UI languages**: follows the system language automatically (Chinese / English)

@@ -202,7 +202,10 @@ where
     let client = build_client()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
 
-    let mut handles = Vec::new();
+    // 用 JoinSet 而不是裸 tokio::spawn：取消任务时 drive 的 future 会被 abort 并 drop，
+    // JoinSet 的 Drop 会 abort_all 所有分片任务 —— 否则取消后分片仍会在后台继续下载
+    // （占满带宽/写临时文件），用户再下同一文件时会非常慢。
+    let mut set = tokio::task::JoinSet::new();
     for i in 0..threads {
         let start = i * chunk;
         if start >= total {
@@ -214,9 +217,9 @@ where
         let headers = headers.to_vec();
         let tx = tx.clone();
         let client = client.clone();
-        handles.push(tokio::spawn(async move {
+        set.spawn(async move {
             download_part(&client, &url, &headers, start, end, &part, tx).await
-        }));
+        });
     }
     drop(tx);
 
@@ -231,7 +234,14 @@ where
             });
         }
     };
-    let (results, _) = tokio::join!(futures_util::future::join_all(handles), monitor);
+    let collect = async move {
+        let mut results = Vec::new();
+        while let Some(res) = set.join_next().await {
+            results.push(res);
+        }
+        results
+    };
+    let (results, _) = tokio::join!(collect, monitor);
     for r in results {
         let inner = r.context("分片任务崩溃")?;
         if let Err(e) = inner {
