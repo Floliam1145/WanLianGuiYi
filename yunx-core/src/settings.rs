@@ -55,6 +55,30 @@ impl Default for Settings {
     }
 }
 
+/// 主窗口允许的逻辑尺寸范围（与 tauri.conf.json 的 minWidth/minHeight 对齐）。
+///
+/// 注意：Tauri 的 `set_size` 在 Windows 上会绕过窗口 min 约束，所以保存/恢复尺寸时
+/// 必须自己再 clamp 一次；否则 settings.json 里一个极小值会让窗口永久变成一条细缝。
+pub const WINDOW_MIN_WIDTH: f64 = 400.0;
+pub const WINDOW_MIN_HEIGHT: f64 = 300.0;
+pub const WINDOW_MAX_SIDE: f64 = 10000.0;
+
+/// 清洗窗口尺寸：任何来源（用户拖动、最小化几何、被改坏的 settings.json）
+/// 都只能落在合理范围；NaN/∞ 回退到默认 480x900。
+pub fn sanitize_window_size(width: f64, height: f64) -> (f64, f64) {
+    let w = if width.is_finite() {
+        width.clamp(WINDOW_MIN_WIDTH, WINDOW_MAX_SIDE)
+    } else {
+        480.0
+    };
+    let h = if height.is_finite() {
+        height.clamp(WINDOW_MIN_HEIGHT, WINDOW_MAX_SIDE)
+    } else {
+        900.0
+    };
+    (w, h)
+}
+
 fn data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -94,9 +118,19 @@ impl Settings {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).ok();
         }
-        let text = serde_json::to_string_pretty(self)?;
+        // 兜底：无论调用方怎么赋值，落盘的窗口尺寸一定是合法的（不会写出 144.8x19.2 这种值）
+        let mut clean = self.clone();
+        let (w, h) = sanitize_window_size(self.window_width, self.window_height);
+        clean.window_width = w;
+        clean.window_height = h;
+        let text = serde_json::to_string_pretty(&clean)?;
         std::fs::write(&path, text)?;
         Ok(())
+    }
+
+    /// 启动恢复用的窗口尺寸（已 clamp；兼容被旧版本写坏的 settings.json）。
+    pub fn window_size(&self) -> (f64, f64) {
+        sanitize_window_size(self.window_width, self.window_height)
     }
 
     /// 按键设置值（字符串），返回更新后的设置。
@@ -115,12 +149,12 @@ impl Settings {
             "github_token" => self.github_token = value.to_string(),
             "window_width" => {
                 if let Ok(v) = value.parse::<f64>() {
-                    self.window_width = v.clamp(400.0, 10000.0);
+                    self.window_width = v.clamp(WINDOW_MIN_WIDTH, WINDOW_MAX_SIDE);
                 }
             }
             "window_height" => {
                 if let Ok(v) = value.parse::<f64>() {
-                    self.window_height = v.clamp(300.0, 10000.0);
+                    self.window_height = v.clamp(WINDOW_MIN_HEIGHT, WINDOW_MAX_SIDE);
                 }
             }
             "quark_no_save_download" => self.quark_no_save_download = value == "true" || value == "1",
@@ -200,6 +234,21 @@ mod compat_tests {
         assert_eq!(s.language, "auto");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 窗口尺寸记忆：极小值（最小化时 Windows 报的 ~160x21）/ 负数 / NaN / 超大值
+    /// 都不能原样落盘或恢复 —— 否则窗口会变成一条细缝。
+    #[test]
+    fn window_size_is_sanitized() {
+        assert_eq!(sanitize_window_size(144.8, 19.2), (400.0, 300.0));
+        assert_eq!(sanitize_window_size(-10.0, 0.0), (400.0, 300.0));
+        assert_eq!(sanitize_window_size(f64::NAN, f64::INFINITY), (480.0, 900.0));
+        assert_eq!(sanitize_window_size(480.0, 748.0), (480.0, 748.0));
+        assert_eq!(sanitize_window_size(99999.0, 99999.0), (10000.0, 10000.0));
+        let mut s = Settings::default();
+        s.window_width = 144.8;
+        s.window_height = 19.2;
+        assert_eq!(s.window_size(), (400.0, 300.0));
     }
 
     /// 完全损坏的 settings.json：先备份 .bak（不静默丢原文件），再回退默认。

@@ -59,11 +59,18 @@
         if (!invoke) return;
         doneBtn.disabled = true;
         doneBtn.textContent = '读取中…';
+        // 后端本身有超时；前端再加一道保险，绝不让按钮永久停在「读取中…」
+        let timer = null;
         try {
-          await invoke('login_complete');
+          await Promise.race([
+            invoke('login_complete'),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), 6000); }),
+          ]);
         } catch (e) {
           doneBtn.textContent = '读取失败，重试';
           doneBtn.disabled = false;
+        } finally {
+          if (timer) clearTimeout(timer);
         }
       });
     }
