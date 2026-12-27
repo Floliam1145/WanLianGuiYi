@@ -1719,14 +1719,19 @@ function prepareLinkDialog(file, index) {
   return linkDialog({
     fileName,
     size: file.size,
-    fetch: (noSave) =>
-      invoke('pan_prepare_link', {
+    fetch: async (noSave) => {
+      // 普通链接（非网盘）：解析时已拿到直链 → 直接展示链接并确认是否下载
+      if (resolveState.direct) {
+        return { url: String(file.fid || ''), name: fileName, size: num(file.size), noSave: false };
+      }
+      return invoke('pan_prepare_link', {
         shareUrl: currentShareUrl(),
         cookie: '',
         pdirFid: currentDirFid(),
         fileIndex: index,
         forceNoSave: noSave,
-      }),
+      });
+    },
   });
 }
 

@@ -373,6 +373,12 @@ impl TaskManager {
 
     /// 取消：中断下载，状态改为 canceled；稍后清理本次的临时分片目录（取消后不再续传，残留只会占盘）。
     pub fn cancel(&self, id: u64) {
+        // 记下取消时的运行序号：稍后清理前必须确认任务仍是「同一 run 的 canceled」——
+        // 取消后立刻重试/继续会复用同 id 的 staging 目录，不能让旧清理线程误删新 run 的分片。
+        let cancel_seq = {
+            let st = lock(&self.inner.state);
+            st.tasks.get(&id).map(|r| r.run_seq)
+        };
         if self.transition(id, Action::Cancel, true) {
             let staging = {
                 let st = lock(&self.inner.state);
@@ -380,11 +386,20 @@ impl TaskManager {
                     .get(&id)
                     .map(|r| staging_path(id, &save_dir_path(&r.data.save_dir)))
             };
-            if let Some(path) = staging {
-                // abort 是异步生效的：稍等分片任务退出（JoinSet abort_all）再删目录
+            if let (Some(path), Some(seq)) = (staging, cancel_seq) {
+                let inner = self.inner.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(500));
-                    let _ = std::fs::remove_dir_all(&path);
+                    let still_same_canceled = {
+                        let st = lock(&inner.state);
+                        st.tasks
+                            .get(&id)
+                            .map(|r| r.run_seq == seq && r.data.task.status == STATUS_CANCELED)
+                            .unwrap_or(false)
+                    };
+                    if still_same_canceled {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
                 });
             }
             self.pump();
@@ -461,6 +476,7 @@ impl TaskManager {
             let changed_now = if let Some(rec) = st.tasks.get_mut(&id) {
                 if apply_action(&mut rec.data.task, action) {
                     rec.data.task.speed = 0;
+                    rec.data.task.phase.clear();
                     rec.last_emit = Instant::now();
                     emit_task = Some(rec.data.task.clone());
                     true
@@ -554,6 +570,7 @@ impl TaskManager {
                     rec.data.task.downloaded = rec.data.task.total;
                     rec.data.task.speed = 0;
                     rec.data.task.error.clear();
+                    rec.data.task.phase.clear();
                     rec.last_emit = Instant::now();
                     emit_task = Some(rec.data.task.clone());
                     dirty = true;

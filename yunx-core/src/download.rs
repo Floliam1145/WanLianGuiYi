@@ -220,11 +220,13 @@ where
     // JoinSet 的 Drop 会 abort_all 所有分片任务 —— 否则取消后分片仍会在后台继续下载
     // （占满带宽/写临时文件），用户再下同一文件时会非常慢。
     let mut set = tokio::task::JoinSet::new();
+    let mut part_count: u64 = 0;
     for i in 0..threads {
         let start = i * chunk;
         if start >= total {
             break;
         }
+        part_count += 1;
         let end = ((i + 1) * chunk).min(total) - 1;
         let part = dir.join(format!(".{file_name}.part{i}"));
         let url = url.to_string();
@@ -260,7 +262,7 @@ where
         let inner = r.context("分片任务崩溃")?;
         if let Err(e) = inner {
             // 清理分片临时文件
-            for i in 0..threads {
+            for i in 0..part_count {
                 let _ = tokio::fs::remove_file(dir.join(format!(".{file_name}.part{i}"))).await;
             }
             // 兜底：分片重试后仍失败（网络波动/服务器限制），回退单流重下（从头）
@@ -278,18 +280,22 @@ where
         merging: true,
     });
 
-    // 合并分片
+    // 合并分片：必须每片都在、合并总字节 == total，否则报错（不能把缺片当成功交付截断文件）
     let mut out = tokio::fs::File::create(&target).await.context("create target")?;
-    for i in 0..threads {
+    let mut merged: u64 = 0;
+    for i in 0..part_count {
         let part = dir.join(format!(".{file_name}.part{i}"));
         if !part.is_file() {
-            continue;
+            bail!("分片缺失：第 {i} 片（{}）", part.display());
         }
         let mut f = tokio::fs::File::open(&part).await.context("open part")?;
-        tokio::io::copy(&mut f, &mut out).await.context("merge part")?;
+        merged += tokio::io::copy(&mut f, &mut out).await.context("merge part")?;
         let _ = tokio::fs::remove_file(&part).await;
     }
-    out.flush().await.ok();
+    if merged != total {
+        bail!("分片合并大小不符：{merged} / {total}");
+    }
+    out.flush().await.context("flush merged file")?;
     on_progress(Progress {
         downloaded: total,
         total: Some(total),
