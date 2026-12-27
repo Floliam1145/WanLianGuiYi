@@ -579,6 +579,12 @@ impl TaskManager {
 // 对外下载执行函数（调度器内部使用；也可由外部手动驱动）
 // ---------------------------------------------------------------------------
 
+/// 判断错误是否是夸克 CDN 的 HTTP 412（临时风控）。
+fn is_quark_412(e: &anyhow::Error) -> bool {
+    let m = format!("{e:#}");
+    m.contains("HTTP 412") || m.contains("412 Precondition Failed")
+}
+
 /// 执行单个任务的下载：按 engine 分发（HLS / builtin 分片 / aria2 / gopeed），
 /// 过程中更新 downloaded/total/speed 并回调，成功时把任务置为 `done` 并返回保存路径。
 ///
@@ -625,20 +631,34 @@ pub async fn run_download(mgr: &TaskManager, id: u64) -> Result<PathBuf> {
             Err(e) => return Err(e),
         },
         // builtin / 未知引擎（normalize 已兜底，这里再兜一次）
-        _ => match builtin_transfer(mgr, &rec, seq).await {
-            Ok(path) => path,
-            Err(e) => {
-                // 夸克 CDN 会对内置下载的 HTTP 客户端特征回 HTTP 412（Precondition Failed），
-                // 而 aria2 的请求能正常通过（实测）。遇到 412 自动改用 aria2 重试一次。
-                let msg = format!("{e:#}");
-                if msg.contains("HTTP 412") || msg.contains("412 Precondition Failed") {
-                    eprintln!("[tasks] 任务 {id}：内置下载遇到 HTTP 412，改用 aria2 重试");
+        _ => {
+            let mut last = builtin_transfer(mgr, &rec, seq).await;
+            // 夸克 CDN 的 HTTP 412 是临时风控（同时间 aria2/curl 也会 412，过一会儿会解除）：
+            // 先退避重试内置两次，仍 412 再让 aria2 兜底。
+            if let Err(e) = &last {
+                if is_quark_412(e) {
+                    for round in 1..=2u64 {
+                        let wait = 6 * round;
+                        eprintln!("[tasks] 任务 {id}：内置下载遇到 HTTP 412（夸克 CDN 临时风控），{wait}s 后重试 {round}/2");
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        last = builtin_transfer(mgr, &rec, seq).await;
+                        match &last {
+                            Ok(_) => break,
+                            Err(e2) if !is_quark_412(e2) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            match last {
+                Ok(path) => path,
+                Err(e) if is_quark_412(&e) => {
+                    eprintln!("[tasks] 任务 {id}：内置重试仍 HTTP 412，改用 aria2 重试");
                     aria2_transfer(mgr, &rec, seq).await.map_err(|e2| {
                         anyhow!("{e:#}；自动改用 aria2 重试也失败：{e2:#}")
                     })?
-                } else {
-                    return Err(e);
                 }
+                Err(e) => return Err(e),
             }
         },
     };

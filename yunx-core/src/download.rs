@@ -34,6 +34,7 @@ where
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
+    let req = apply_aria2_fingerprint(req);
     let resp = req.send().await.context("send request")?;
     if !resp.status().is_success() {
         anyhow::bail!("HTTP {}", resp.status());
@@ -62,8 +63,19 @@ where
 fn build_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .user_agent("YunX-RS/0.1")
+        // HTTP/1.1（aria2 也是 HTTP/1.1；实测 412 风控窗口期加 aria2 式请求头可放行）
+        .http1_only()
         .build()
         .context("build http client")?)
+}
+
+/// 让内置下载的请求尽量贴近 aria2 的请求特征。
+/// 实测（同一 URL / 同一 cookie）：夸克 CDN 的 412 风控在“轻”时拦截裸 curl，却对 aria2 放行；
+/// 给 curl 补上 aria2 的 Accept(marklink)/Want-Digest/Connection 头后也能 200。
+fn apply_aria2_fingerprint(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    req.header("Accept", "*/*,application/metalink4+xml,application/metalink+xml")
+        .header("Want-Digest", "SHA-512;q=1, SHA-256;q=1, SHA;q=0.1")
+        .header("Connection", "keep-alive")
 }
 
 /// 探测总大小：先 Range: bytes=0-0 看 206 + Content-Range，失败退 Content-Length。
@@ -73,6 +85,7 @@ async fn probe_size(url: &str, headers: &[(String, String)]) -> Result<Option<u6
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
+    let req = apply_aria2_fingerprint(req);
     let resp = match req.send().await {
         Ok(r) => r,
         Err(_) => return Ok(None),
@@ -114,6 +127,7 @@ async fn download_part(
         for (k, v) in headers {
             req = req.header(k.as_str(), v.as_str());
         }
+        let req = apply_aria2_fingerprint(req);
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {

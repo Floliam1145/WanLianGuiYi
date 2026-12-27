@@ -418,7 +418,8 @@ async fn download_asset(spec: &EngineSpec, release: &Release, tmp: &Path) -> Res
     let mut errors: Vec<String> = Vec::new();
     for url in urls {
         let _ = tokio::fs::remove_file(tmp).await;
-        match crate::download::fetch_to_file(&url, &file_name, dir, &[], |_| {}).await {
+        // 引擎包下载也走内置分片并行（高速）；不支持 Range 的镜像/小文件会自动回退单流
+        match crate::download::fetch_to_file_parallel(&url, &file_name, dir, &[], 8, |_| {}).await {
             Ok(path) => match verify_package(&path, release) {
                 Ok(()) => return Ok(path),
                 Err(err) => {
