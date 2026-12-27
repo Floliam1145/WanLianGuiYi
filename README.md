@@ -40,7 +40,7 @@ Requires Windows 10 / 11 (x64). On first launch the app detects WebView2 and ins
 
 ## Upgrading from YunXi 1.0.0 / WanLianGuiYi 1.0.1
 
-WanLianGuiYi 1.0.2 fixes the in-app auto-update restart on the non-ASCII install path (`%LOCALAPPDATA%\万链归一`).
+WanLianGuiYi 1.0.3 fixes the in-app auto-update restart on the non-ASCII install path (`%LOCALAPPDATA%\万链归一`).
 
 - **In-app**: Settings → About & updates → Check for updates → Update now. The installer launches the new version itself (`NSIS_HOOK_POSTINSTALL`, wide-char API), so the restart works with the Chinese install path.
 - **From YunXi 1.0.0**: the 1.0.0 updater only looked for `%LOCALAPPDATA%\YunXi` candidates that 1.0.1 removes. Starting with 1.0.2 the installer starts the new version directly, so the in-app update lands in 1.0.2.

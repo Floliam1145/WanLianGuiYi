@@ -2180,6 +2180,30 @@ async function boot() {
   } catch (err) {
     console.warn('[Yunx] ping 失败：' + errorText(err));
   }
+
+  // 启动后自动检查更新：有新版时弹窗提醒（避免用户错过重要更新）
+  window.setTimeout(() => {
+    checkUpdateOnStartup();
+  }, 2500);
+}
+
+/** 启动时静默检查更新；有新版 → 弹窗提示 → 前往「关于与更新」。 */
+async function checkUpdateOnStartup() {
+  try {
+    const result = await invoke('check_update');
+    if (!result || !result.has_update) return;
+    const latest = String(result.tag || '').replace(/^v/i, '');
+    const current = String(result.current || '').replace(/^v/i, '');
+    const go = await dialog({
+      title: '发现新版本 v' + latest,
+      body: '当前版本 v' + current + ' → 最新版本 v' + latest + '。\n点击「查看更新」前往「关于与更新」，可查看更新内容并立即更新。',
+      confirmText: '查看更新',
+      cancelText: '稍后',
+    });
+    if (go) router.go('about');
+  } catch (_) {
+    /* 启动时网络失败静默忽略，不影响使用 */
+  }
 }
 
 try {
