@@ -116,10 +116,11 @@ async fn download_part(
     start: u64,
     end: u64,
     path: &Path,
-    tx: tokio::sync::mpsc::UnboundedSender<u64>,
+    tx: tokio::sync::mpsc::UnboundedSender<i64>,
 ) -> Result<()> {
     let expected = end - start + 1;
     let mut last_err: Option<anyhow::Error> = None;
+    let mut sent: i64 = 0;
     for attempt in 0..=3 {
         let mut req = client
             .get(url)
@@ -167,11 +168,25 @@ async fn download_part(
                 break;
             }
             written += chunk.len() as u64;
+            // 流式增量进度：每 ~64KB 上报一次（不再等整片完成才报）→ 进度条/速度平滑更新
+            let delta = written as i64 - sent;
+            if delta >= 65536 {
+                let _ = tx.send(delta);
+                sent += delta;
+            }
         }
         file.flush().await.ok();
         if ok && written == expected {
-            let _ = tx.send(written);
+            let rest = written as i64 - sent;
+            if rest > 0 {
+                let _ = tx.send(rest);
+            }
             return Ok(());
+        }
+        // 本次尝试失败（将重试或放弃）：抵消已上报的增量，避免重复计数
+        if sent > 0 {
+            let _ = tx.send(-sent);
+            sent = 0;
         }
         last_err = Some(anyhow::anyhow!(
             "分片 [{}..{}] 写入字节不足（{} / {}）",
@@ -183,6 +198,9 @@ async fn download_part(
         if attempt < 3 {
             tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1) as u64)).await;
         }
+    }
+    if sent > 0 {
+        let _ = tx.send(-sent);
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("分片 [{}..{}] 下载失败", start, end)))
 }
@@ -214,7 +232,7 @@ where
     // 所有分片共享一个 HTTP client（连接池复用）：避免每个分片各自新建 client 重新 TLS 握手，
     // 高并发（如 128 线程）时明显降低握手失败率。
     let client = build_client()?;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<i64>();
 
     // 用 JoinSet 而不是裸 tokio::spawn：取消任务时 drive 的 future 会被 abort 并 drop，
     // JoinSet 的 Drop 会 abort_all 所有分片任务 —— 否则取消后分片仍会在后台继续下载
@@ -240,11 +258,11 @@ where
     drop(tx);
 
     let monitor = async {
-        let mut downloaded: u64 = 0;
+        let mut downloaded: i64 = 0;
         while let Some(n) = rx.recv().await {
-            downloaded += n;
+            downloaded = (downloaded + n).max(0);
             on_progress(Progress {
-                downloaded,
+                downloaded: (downloaded as u64).min(total),
                 total: Some(total),
                 merging: false,
             });
@@ -366,12 +384,16 @@ mod retry_tests {
         });
         let client = build_client().unwrap();
         let path = std::env::temp_dir().join("yunx-download-part-retry-test.bin");
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<i64>();
         let url = format!("http://{addr}/part.bin");
         download_part(&client, &url, &[], 0, (total - 1) as u64, &path, tx)
             .await
             .expect("should retry after 500 and succeed");
-        assert_eq!(rx.recv().await, Some(total as u64));
+        let mut got: i64 = 0;
+        while let Some(n) = rx.recv().await {
+            got += n;
+        }
+        assert_eq!(got, total as i64);
         assert_eq!(std::fs::read(&path).unwrap(), payload);
         assert!(counter.load(Ordering::SeqCst) >= 2, "must have retried");
         let _ = std::fs::remove_file(&path);
