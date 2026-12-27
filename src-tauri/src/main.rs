@@ -1144,10 +1144,16 @@ async fn engine_status() -> serde_json::Value {
 }
 
 #[tauri::command]
-async fn engine_prepare(engine: String) -> Result<String, String> {
-    yunx_core::provision::install(&engine)
-        .await
-        .map_err(|e| e.to_string())
+async fn engine_prepare(app: tauri::AppHandle, engine: String) -> Result<String, String> {
+    let eng = engine.clone();
+    yunx_core::provision::install_with_progress(&engine, move |downloaded, total| {
+        let _ = app.emit(
+            "engine-progress",
+            serde_json::json!({ "engine": eng, "downloaded": downloaded, "total": total }),
+        );
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

@@ -14,7 +14,7 @@
 'use strict';
 
 const SETTINGS = (() => {
-  const { invoke, router, ui, state } = window.Yunx;
+  const { invoke, router, ui, state, listen } = window.Yunx;
 
   const THEME_COLORS = [
     { hex: '#6750A4', name: '紫' },
@@ -149,13 +149,41 @@ const SETTINGS = (() => {
     render();
   }
 
+  /** 引擎包下载进度行（「一键准备」时显示：已下载 / 总大小 / 百分比） */
+  function showEngineProgress(engine, downloaded, total) {
+    let line = document.getElementById('engine-progress-line');
+    if (!line) {
+      line = el('div', 'hint');
+      line.id = 'engine-progress-line';
+      const host = view.host && view.host.isConnected ? view.host : document.getElementById('page');
+      if (host) host.append(line);
+    }
+    if (!line) return;
+    const mb = (n) => (Number(n || 0) / 1048576).toFixed(1) + ' MB';
+    const d = Number(downloaded || 0);
+    const t = Number(total || 0);
+    line.textContent = engine + ' 下载中… ' + mb(d) + (t > 0 ? ' / ' + mb(t) + ' (' + ((d * 100) / t).toFixed(1) + '%)' : '');
+  }
+  function clearEngineProgress() {
+    const line = document.getElementById('engine-progress-line');
+    if (line) line.remove();
+  }
+
   async function engineAction(engine, action) {
     const key = engine + ':' + action;
     if (view.busy[key]) return;
     view.busy[key] = true;
     render();
+    let stopEngineProgress = null;
     try {
       if (action === 'prepare') {
+        try {
+          stopEngineProgress = await listen('engine-progress', (ev) => {
+            const p = (ev && ev.payload) || {};
+            if (String(p.engine || '') !== engine) return;
+            showEngineProgress(engine, p.downloaded, p.total);
+          });
+        } catch (_) {}
         toast('正在准备 ' + engine + '（下载/校验/解压）…', 'info', 4000);
         await invoke('engine_prepare', { engine });
         toast(engine + ' 已就绪', 'success');
@@ -169,6 +197,8 @@ const SETTINGS = (() => {
     } catch (err) {
       toast(engine + ' 操作失败：' + errText(err), 'error', 5000);
     } finally {
+      try { if (stopEngineProgress) stopEngineProgress(); } catch (_) {}
+      clearEngineProgress();
       view.busy[key] = false;
       await loadEngines();
     }

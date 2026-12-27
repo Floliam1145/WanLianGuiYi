@@ -399,7 +399,15 @@ fn mirror_prefix() -> Option<String> {
 }
 
 /// 下载资产 zip 到临时文件：直连优先，失败再试镜像；每个地址下载后都做大小/digest 校验。
-async fn download_asset(spec: &EngineSpec, release: &Release, tmp: &Path) -> Result<PathBuf> {
+async fn download_asset<F>(
+    spec: &EngineSpec,
+    release: &Release,
+    tmp: &Path,
+    on_progress: &mut F,
+) -> Result<PathBuf>
+where
+    F: FnMut(u64, Option<u64>) + Send,
+{
     let dir = tmp.parent().context("临时文件没有父目录")?;
     let file_name = tmp
         .file_name()
@@ -418,8 +426,13 @@ async fn download_asset(spec: &EngineSpec, release: &Release, tmp: &Path) -> Res
     let mut errors: Vec<String> = Vec::new();
     for url in urls {
         let _ = tokio::fs::remove_file(tmp).await;
+        on_progress(0, None);
         // 引擎包下载也走内置分片并行（高速）；不支持 Range 的镜像/小文件会自动回退单流
-        match crate::download::fetch_to_file_parallel(&url, &file_name, dir, &[], 8, |_| {}).await {
+        match crate::download::fetch_to_file_parallel(&url, &file_name, dir, &[], 8, |p| {
+            on_progress(p.downloaded, p.total)
+        })
+        .await
+        {
             Ok(path) => match verify_package(&path, release) {
                 Ok(()) => return Ok(path),
                 Err(err) => {
@@ -663,6 +676,14 @@ pub async fn latest_release(engine: &str) -> Result<(String, String, String, u64
 /// 已安装且不比最新旧时直接返回现有 exe（不重复下载）；引擎正在运行时拒绝更新
 /// （Windows 上运行中的 exe 无法被覆盖）。成功后写 `version.txt` 并返回本地 exe 路径。
 pub async fn install(engine: &str) -> Result<String> {
+    install_with_progress(engine, |_, _| {}).await
+}
+
+/// 同 install，但通过 on_progress 回调（已下载字节, 可选总量）回报引擎包下载进度。
+pub async fn install_with_progress<F>(engine: &str, mut on_progress: F) -> Result<String>
+where
+    F: FnMut(u64, Option<u64>) + Send,
+{
     let spec = spec(engine)?;
     let _guard = ENGINE_LOCK.lock().await;
     let release = fetch_release(engine).await?;
@@ -683,7 +704,7 @@ pub async fn install(engine: &str) -> Result<String> {
         .await
         .with_context(|| format!("创建引擎目录失败：{}", dir.display()))?;
     let tmp = dir.join(format!("{}.tmp", release.asset_name));
-    let downloaded = download_asset(spec, &release, &tmp).await?;
+    let downloaded = download_asset(spec, &release, &tmp, &mut on_progress).await?;
     // 解压 / 落地是同步文件操作（还要等 tar 子进程），丢到阻塞线程池
     let work_dir = dir.clone();
     let release_for_task = release.clone();

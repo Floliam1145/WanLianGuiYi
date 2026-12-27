@@ -50,7 +50,8 @@ where
         let chunk = chunk.context("read chunk")?;
         file.write_all(&chunk).await.context("write chunk")?;
         downloaded += chunk.len() as u64;
-        if downloaded - last_report >= 512 * 1024 {
+        // 单流下载：每 ~64KB 上报一次（原来 512KB，慢速时进度会长时间不动）
+        if downloaded - last_report >= 64 * 1024 {
             last_report = downloaded;
             on_progress(Progress { downloaded, total, merging: false });
         }
