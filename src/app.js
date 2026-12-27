@@ -1606,7 +1606,17 @@ function prepareLinkDialog(file, index) {
     const detail = el('div', 'hint');
     const err = el('div', 'err');
     err.hidden = true;
-    body.append(status, detail, err);
+    // 成功后才显示：完整下载直链（可查看/复制）+ 是否下载的确认
+    const linkWrap = el('div', 'link-box');
+    linkWrap.hidden = true;
+    const linkText = el('textarea', 'textarea link-text');
+    linkText.readOnly = true;
+    linkText.rows = 3;
+    linkText.spellcheck = false;
+    linkWrap.append(linkText);
+    const ask = el('div', 'hint', '是否下载？');
+    ask.hidden = true;
+    body.append(status, detail, err, linkWrap, ask);
     box.append(body);
     const actions = el('div', 'dialog-actions');
     box.append(actions);
@@ -1620,30 +1630,59 @@ function prepareLinkDialog(file, index) {
         resolve(value);
       }, 180);
     };
+    const copyLink = async () => {
+      try {
+        await navigator.clipboard.writeText(linkText.value);
+        toast('已复制链接', 'success', 2000);
+      } catch (_) {
+        try {
+          linkText.focus();
+          linkText.select();
+          document.execCommand('copy');
+          toast('已复制链接', 'success', 2000);
+        } catch (e2) {
+          toast('复制失败，请手动选中复制', 'error', 3000);
+        }
+      }
+    };
     const showLoading = () => {
       actions.replaceChildren(button('取消', 'btn btn-ghost', () => close(null)));
+      status.hidden = false;
       status.textContent = '正在获取下载链接…';
       status.classList.add('loading');
       detail.textContent = fileName + (file.size ? ' · ' + fmtSize(file.size) : '');
       err.hidden = true;
+      linkWrap.hidden = true;
+      linkText.value = '';
+      ask.hidden = true;
     };
     const showReady = (result) => {
       actions.replaceChildren();
-      status.textContent = '已获取下载链接' + (result.noSave ? '（免转存）' : '');
+      // 成功：隐藏「已获取下载链接」状态行（标题已说明），只留文件信息 + 链接 + 是否下载
+      status.hidden = true;
       status.classList.remove('loading');
-      detail.textContent = (result.name || fileName) + (result.size ? ' · ' + fmtSize(result.size) : '');
+      detail.textContent = (result.name || fileName) + (result.size ? ' · ' + fmtSize(result.size) : '') + (result.noSave ? ' · 免转存' : '');
       err.hidden = true;
+      // 展示下载直链，询问是否下载
+      linkWrap.hidden = false;
+      linkText.value = String(result.url || '');
+      ask.hidden = false;
       actions.append(
         button('取消', 'btn btn-ghost', () => close(null)),
+        button('复制链接', 'btn btn-outline', copyLink),
         button('开始下载', 'btn', () => close(result))
       );
     };
     const showError = (message, canRetryNoSave) => {
       actions.replaceChildren();
+      status.hidden = false;
       status.textContent = '获取下载链接失败';
       status.classList.remove('loading');
       err.hidden = false;
       err.textContent = message;
+      linkWrap.hidden = true;
+      linkText.value = '';
+      ask.hidden = true;
       actions.append(button('取消', 'btn btn-ghost', () => close(null)));
       if (canRetryNoSave) {
         actions.append(button('改用免转存下载', 'btn btn-outline', () => runFetch(true)));
@@ -1656,13 +1695,19 @@ function prepareLinkDialog(file, index) {
       forceNoSave = noSave;
       showLoading();
       try {
-        const result = await invoke('pan_prepare_link', {
-          shareUrl: currentShareUrl(),
-          cookie: '',
-          pdirFid: currentDirFid(),
-          fileIndex: index,
-          forceNoSave,
-        });
+        let result;
+        if (resolveState.direct) {
+          // 普通链接：解析时已拿到直链 → 直接展示链接并确认是否下载
+          result = { url: String(file.fid || ''), name: String(file.file_name || ''), size: num(file.size), noSave: false };
+        } else {
+          result = await invoke('pan_prepare_link', {
+            shareUrl: currentShareUrl(),
+            cookie: '',
+            pdirFid: currentDirFid(),
+            fileIndex: index,
+            forceNoSave,
+          });
+        }
         showReady(result || {});
       } catch (e) {
         // 后端失败时可能返回 JSON 字符串 { message, canRetryNoSave }
@@ -1686,10 +1731,8 @@ async function startFileDownload(file, index) {
   const existing = dlJobs.get(fileName);
   if (existing && existing.active) return;
 
-  // 普通链接：探测到的直链直接下载，不需要网盘「获取下载链接」对话框
-  const prepared = resolveState.direct
-    ? { url: String(file.fid || ''), name: String(file.file_name || ''), size: num(file.size), noSave: false }
-    : await prepareLinkDialog(file, index);
+  // 网盘/普通链接统一：先弹「获取下载链接」对话框 → 展示直链 → 用户确认是否下载
+  const prepared = await prepareLinkDialog(file, index);
   if (!prepared || !prepared.url) return;
 
   const job = {

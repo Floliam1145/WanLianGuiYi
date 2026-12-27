@@ -377,7 +377,14 @@ export const EN = {
   "无法访问链接（": "Cannot access link (",
   "无法访问链接：": "Cannot access link: ",
   "不是可下载的链接": "Not a downloadable link",
-  "正在合成分片": "Merging chunks…"
+  "正在合成分片": "Merging chunks…",
+  "下载链接": "Download link",
+  "复制链接": "Copy link",
+  "已复制链接": "Link copied",
+  "是否下载？可先复制链接，确认后开始下载。": "Download this file? You can copy the link first, then confirm to start.",
+  "已获取下载链接（免转存）": "Link retrieved (no-save)",
+  "复制失败，请手动选中复制": "Copy failed — please select and copy manually",
+  "是否下载？": "Download this file?"
 };
 
 /** 片段规则：带尾随空格 / 冒号 / "（" / "，共" 结尾，或英文值以空格结尾的 key */

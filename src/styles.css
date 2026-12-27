@@ -1557,3 +1557,20 @@ button:focus:not(:focus-visible) {
 
 /* 品牌图标（原版 logos 资源） */
 .platform-logo-img { width: 38px; height: 38px; border-radius: 12px; object-fit: contain; flex: none; background: transparent; }
+
+/* --- 「获取下载链接」对话框：展示直链 --- */
+.link-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.link-text {
+  min-height: 64px;
+  max-height: 120px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, 'Courier New', monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-all;
+  resize: none;
+  overflow-y: auto;
+}
