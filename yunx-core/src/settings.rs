@@ -9,6 +9,8 @@ use std::path::PathBuf;
 pub struct Settings {
     /// 主题色（Material 3 primary）
     pub theme_color: String,
+    /// 自定义界面背景色（空 = 跟随深浅模式的默认背景）
+    pub bg_color: String,
     /// dark / light
     pub theme: String,
     /// builtin / aria2 / gopeed
@@ -38,6 +40,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme_color: "#6750A4".into(),
+            bg_color: String::new(),
             theme: "dark".into(),
             engine: "builtin".into(),
             threads: 8,
@@ -144,6 +147,7 @@ impl Settings {
     pub fn set_key_value(&mut self, key: &str, value: &str) {
         match key {
             "theme_color" => self.theme_color = value.to_string(),
+            "bg_color" => self.bg_color = value.trim().to_string(),
             "theme" => self.theme = value.to_string(),
             "engine" => self.engine = value.to_string(),
             "threads" => {
@@ -258,6 +262,18 @@ mod compat_tests {
 
     /// set_key 对 NaN / inf 也必须清洗后写回 self，保证返回值（序列化给前端）与落盘一致，
     /// 不会出现内存 NaN 被 serde_json 序列化成 null、磁盘却是默认值的分裂。
+    #[test]
+    fn bg_color_defaults_empty_and_settable_without_touching_disk() {
+        // 旧 settings.json 无 bg_color 字段 → serde default 补空串（默认背景）
+        let s: Settings = serde_json::from_str(r##"{"theme_color":"#6750A4","theme":"dark"}"##).unwrap();
+        assert_eq!(s.bg_color, "");
+        let mut s = Settings::default();
+        s.set_key_value("bg_color", "  #000000  ");
+        assert_eq!(s.bg_color, "#000000");
+        s.set_key_value("bg_color", "");
+        assert_eq!(s.bg_color, "", "空串用于恢复默认背景");
+    }
+
     #[test]
     fn set_key_non_finite_window_size_is_sanitized_in_return_value() {
         let mut s = Settings::default();

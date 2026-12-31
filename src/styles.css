@@ -1592,3 +1592,115 @@ button:focus:not(:focus-visible) {
 .link-save-dir .mono { word-break: break-all; user-select: text; }
 .link-nosave-tag { margin-left: 6px; }
 .dl-sec-count { opacity: .85; }
+
+/* ===== 外观设置：预览、模式缩略卡、色板与自定义颜色 ===== */
+.preview-stage {
+  background: var(--surface);
+  border: 1px solid var(--outline-variant);
+  border-radius: 12px;
+  padding: 10px;
+  transition: background-color .2s ease, border-color .2s ease;
+}
+.preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--surface2);
+  border: 1px solid var(--outline-variant);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.preview-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.preview-title { font-size: 13px; font-weight: 600; color: var(--on); }
+.preview-btns { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+
+.mode-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 12px;
+  border: 1.5px solid var(--outline-variant);
+  background: var(--surface);
+  color: var(--on);
+  font: inherit;
+  cursor: pointer;
+  transition: border-color .15s ease, background-color .15s ease;
+}
+.mode-card:hover { border-color: var(--primary); }
+.mode-card.is-active { border-color: var(--primary); background: var(--primary-soft); box-shadow: 0 0 0 1px var(--primary) inset; }
+.mode-card-label { font-size: 12px; text-align: center; color: var(--on); }
+.mode-thumb {
+  position: relative;
+  height: 44px;
+  border-radius: 7px;
+  border: 1px solid rgba(128, 128, 128, .35);
+  overflow: hidden;
+}
+.mt-bar { position: absolute; height: 4px; border-radius: 2px; }
+.mt-bar-a { left: 10px; top: 9px; width: 42%; }
+.mt-bar-b { left: 10px; top: 19px; width: 68%; opacity: .6; }
+.mt-bar-c { left: 10px; top: 28px; width: 32%; }
+.thumb-dark { background: #141218; }
+.thumb-dark .mt-bar { background: rgba(230, 224, 233, .75); }
+.thumb-dark .mt-bar-a { background: #D0BCFF; }
+.thumb-light { background: #F7F2FA; }
+.thumb-light .mt-bar { background: rgba(32, 28, 40, .55); }
+.thumb-light .mt-bar-a { background: #6750A4; }
+.thumb-auto { background: linear-gradient(90deg, #141218 0 50%, #F7F2FA 50% 100%); }
+.thumb-auto .mt-bar { left: auto; right: 8px; width: 32%; }
+.thumb-auto .mt-bar-a { left: 8px; right: auto; background: #D0BCFF; top: 9px; }
+.thumb-auto .mt-bar-b { top: 20px; background: rgba(32, 28, 40, .5); }
+
+.palette-grid { display: flex; flex-wrap: wrap; gap: 10px 12px; }
+.palette-grid-4 { display: grid; grid-template-columns: repeat(4, max-content); gap: 12px 18px; justify-content: start; }
+.palette-grid-5 { display: grid; grid-template-columns: repeat(5, max-content); gap: 12px 12px; justify-content: start; }
+.swatch-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: 0;
+  padding: 2px;
+  cursor: pointer;
+  color: var(--variant);
+}
+.swatch-name { font-size: 11px; line-height: 1.2; white-space: nowrap; }
+.swatch-item:hover .swatch-name { color: var(--on); }
+.swatch {
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+}
+.swatch.swatch-active::after {
+  content: '✓';
+  color: #FFFFFF;
+  font-weight: 700;
+  font-size: 15px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .65);
+}
+.bg-swatch { border: 1px solid var(--outline); }
+.bg-swatch-auto {
+  background: repeating-linear-gradient(135deg, var(--surface3) 0 6px, var(--surface) 6px 12px) !important;
+}
+.bg-swatch.swatch-active::after { color: var(--primary-text); text-shadow: none; }
+
+.custom-color-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.color-input {
+  width: 38px;
+  height: 32px;
+  padding: 2px;
+  border: 1px solid var(--outline);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: pointer;
+  flex: none;
+}
+.hex-input { width: 104px; flex: none; font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }

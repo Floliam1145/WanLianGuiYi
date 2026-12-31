@@ -16,11 +16,23 @@
 const SETTINGS = (() => {
   const { invoke, router, ui, state, listen } = window.Yunx;
 
+  const DEFAULT_ACCENT_HEX = '#6750A4';
   const THEME_COLORS = [
-    { hex: '#6750A4', name: '紫' },
-    { hex: '#006A6A', name: '青' },
-    { hex: '#7D5260', name: '玫瑰' },
+    { hex: '#6750A4', name: '默认紫' },
+    { hex: '#0061A4', name: '海洋蓝' },
+    { hex: '#006C4C', name: '翡翠绿' },
+    { hex: '#006A6A', name: '青碧' },
+    { hex: '#B04A17', name: '暖橙' },
+    { hex: '#A63A64', name: '玫瑰粉' },
     { hex: '#4A5C92', name: '蓝灰' },
+    { hex: '#7D5260', name: '干枯玫瑰' },
+  ];
+  const BG_PRESETS = [
+    { hex: '', name: '默认底色' },
+    { hex: '#000000', name: '纯黑' },
+    { hex: '#1A1C22', name: '深空灰' },
+    { hex: '#1C1917', name: '暖炭灰' },
+    { hex: '#F5F0FA', name: '雾紫白' },
   ];
 
   /** 一级分区定义（对齐原版 SettingsSection） */
@@ -496,10 +508,11 @@ const SETTINGS = (() => {
   }
 
   function renderIndex(host) {
+    const anim = view.animate;
+    view.animate = null;
     const wrap = el('div');
-    if (view.animate === 'out') {
+    if (anim === 'out') {
       wrap.classList.add('index-enter');
-      view.animate = null;
     }
     host.append(wrap);
     const head = el('div', 'page-head');
@@ -509,16 +522,29 @@ const SETTINGS = (() => {
     head.append(box);
     wrap.append(head);
 
-    const list = el('div', 'stack');
+    // 与账号页 / 解析页保持一致的卡片式列表：外层 .list 圆角边框容器 + 行内图标色块 + 标题副标题 + 右侧箭头
+    const list = el('div', 'list' + (anim === 'out' ? '' : ' list-enter'));
+    const CATEGORY_ICONS = {
+      download: '<path d="M12 3.5v11"/><path d="m7.5 10 4.5 4.5 4.5-4.5"/><path d="M4.5 19.5h15"/>',
+      network: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.5 2.3 3.8 5.2 3.8 8.5s-1.3 6.2-3.8 8.5c-2.5-2.3-3.8-5.2-3.8-8.5S9.5 5.8 12 3.5z"/>',
+      appearance: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+      datalog: '<ellipse cx="12" cy="6" rx="7.5" ry="3"/><path d="M4.5 6v12c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3V6"/><path d="M4.5 12c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3"/>',
+      about: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5"/><path d="M12 7.8h.01"/>',
+    };
+    const iconHtml = (paths) =>
+      '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+      paths + '</svg>';
+
     SECTIONS.forEach((section) => {
-      const card = el('div', 'list-row clickable settings-entry');
+      const row = el('div', 'list-row clickable');
+      const iconBox = el('div', 'file-icon');
+      iconBox.innerHTML = iconHtml(CATEGORY_ICONS[section.id] || CATEGORY_ICONS.about);
       const main = el('div', 'list-row-main');
       main.append(el('div', 'list-row-title', section.title));
       main.append(el('div', 'list-row-sub', section.summary));
-      card.append(main);
       const arrow = el('div', 'settings-arrow', '›');
-      card.append(arrow);
-      card.addEventListener('click', () => {
+      row.append(iconBox, main, arrow);
+      row.addEventListener('click', () => {
         if (section.id === 'about') {
           router.go('about');
           return;
@@ -527,9 +553,12 @@ const SETTINGS = (() => {
         view.animate = 'in';
         render();
       });
-      list.append(card);
+      list.append(row);
     });
     wrap.append(list);
+    const tip = el('div', 'hint', '点分类进入对应设置项，更改会自动保存。');
+    tip.style.marginTop = '10px';
+    wrap.append(tip);
   }
 
   function sectionHead(host, title, subtitle) {
@@ -703,23 +732,194 @@ const SETTINGS = (() => {
       tokenRow.append(token, tokenStatus);
       card.append(tokenRow);
     } else if (sectionId === 'appearance') {
-      card.append(sectionLabel('主题色'));
-      card.append(
-        colorPicker(THEME_COLORS, settings().theme_color || '#6750A4', (hex) => setSetting('theme_color', hex))
+      const normalizeHexLocal = (v) => {
+        const m = String(v || '').trim().match(/^#?([0-9a-f]{6})$/i);
+        return m ? '#' + m[1].toLowerCase() : '';
+      };
+
+      // —— 顶部实时预览（直接用应用真实组件 class，全局 CSS 变量变化时自动同步变色，无需重绘 DOM）——
+      card.append(sectionLabel('预览效果'));
+      const stage = el('div', 'preview-stage');
+      const pCard = el('div', 'preview-card card-flat');
+      const pTop = el('div', 'preview-top');
+      pTop.append(el('span', 'preview-title', '预览文件.zip'), el('span', 'badge is-done', '已完成'));
+      const pProg = el('div', 'progress');
+      const pFill = el('div', 'fill');
+      pFill.style.width = '68%';
+      pProg.append(pFill);
+      const pBtns = el('div', 'preview-btns');
+      pBtns.append(
+        button('开始下载', 'btn btn-xs', () => {}),
+        button('打开所在位置', 'btn btn-xs btn-outline', () => {}),
+        button('粘贴', 'btn btn-xs btn-ghost', () => {})
       );
+      pCard.append(pTop, pProg, pBtns);
+      stage.append(pCard);
+      card.append(stage);
+
       card.append(el('div', 'divider'));
+
+      // —— 深浅模式：图形缩略选项卡（跟随系统 / 深色 / 浅色）——
       card.append(sectionLabel('深浅模式'));
-      card.append(
-        segmented(
-          [
-            { label: '跟随系统', value: 'auto' },
-            { label: '深色', value: 'dark' },
-            { label: '浅色', value: 'light' },
-          ],
-          String(settings().theme || 'dark'),
-          (v) => setSetting('theme', v)
-        )
-      );
+      const modeDefs = [
+        { value: 'auto', label: '跟随系统', thumb: 'thumb-auto' },
+        { value: 'dark', label: '深色', thumb: 'thumb-dark' },
+        { value: 'light', label: '浅色', thumb: 'thumb-light' },
+      ];
+      const modeGrid = el('div', 'mode-cards');
+      const modeBtns = new Map();
+      modeDefs.forEach((m) => {
+        const b = button('', 'mode-card', async () => {
+          if (b.classList.contains('is-active')) return;
+          const ok = await setSetting('theme', m.value);
+          if (ok) syncModeActive(m.value);
+        });
+        const thumb = el('div', 'mode-thumb ' + m.thumb);
+        thumb.innerHTML = '<span class="mt-bar mt-bar-a"></span><span class="mt-bar mt-bar-b"></span><span class="mt-bar mt-bar-c"></span>';
+        b.append(thumb, el('span', 'mode-card-label', m.label));
+        modeBtns.set(m.value, b);
+        modeGrid.append(b);
+      });
+      const syncModeActive = (val) => {
+        modeBtns.forEach((btnEl, key) => btnEl.classList.toggle('is-active', key === val));
+      };
+      syncModeActive(String(settings().theme || 'dark'));
+      card.append(modeGrid);
+
+      card.append(el('div', 'divider'));
+
+      // —— 主题色：8 色板（带名称与选中勾）+ 自定义取色/Hex + 恢复默认色 ——
+      card.append(sectionLabel('主题色'));
+      const palette = el('div', 'palette-grid-4');
+      const swatchBtns = new Map();
+      THEME_COLORS.forEach((c) => {
+        const item = el('button', 'swatch-item');
+        item.type = 'button';
+        const dot = el('span', 'swatch' + (String(settings().theme_color || DEFAULT_ACCENT_HEX).toLowerCase() === c.hex.toLowerCase() ? ' swatch-active' : ''));
+        dot.style.background = c.hex;
+        item.title = c.name;
+        item.append(dot, el('span', 'swatch-name', c.name));
+        item.addEventListener('click', async () => {
+          const ok = await setSetting('theme_color', c.hex);
+          if (ok) syncAccentUI(c.hex);
+        });
+        swatchBtns.set(c.hex.toLowerCase(), dot);
+        palette.append(item);
+      });
+      card.append(palette);
+
+      // 自定义颜色行（原生取色器 + Hex 输入）
+      const hexInput = (initial) => {
+        const inp = el('input', 'input hex-input');
+        inp.type = 'text';
+        inp.spellcheck = false;
+        inp.placeholder = '#6750A4';
+        inp.maxLength = 7;
+        inp.value = initial || '';
+        inp.dataset.settingKey = 'theme_hex_' + Math.random().toString(36).slice(2, 7);
+        return inp;
+      };
+      const customAccentRow = el('div', 'custom-color-row');
+      const colorNative = el('input', 'color-input');
+      colorNative.type = 'color';
+      colorNative.title = '自定义主题色';
+      colorNative.value = normalizeHexLocal(settings().theme_color) || DEFAULT_ACCENT_HEX;
+      const accentHex = hexInput(String(settings().theme_color || DEFAULT_ACCENT_HEX));
+      accentHex.dataset.settingKey = 'theme_color_custom';
+      const applyCustomAccent = async (raw) => {
+        const hex = normalizeHexLocal(raw);
+        if (!hex) {
+          toast('请输入 6 位颜色值，如 #6750A4', 'error');
+          syncAccentUI(settings().theme_color || DEFAULT_ACCENT_HEX);
+          return;
+        }
+        if (hex === normalizeHexLocal(settings().theme_color)) { syncAccentUI(hex); return; }
+        const ok = await setSetting('theme_color', hex);
+        if (ok) syncAccentUI(hex);
+      };
+      colorNative.addEventListener('input', () => {
+        accentHex.value = colorNative.value;
+      });
+      colorNative.addEventListener('change', () => applyCustomAccent(colorNative.value));
+      accentHex.addEventListener('change', () => applyCustomAccent(accentHex.value));
+      accentHex.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); applyCustomAccent(accentHex.value); }
+      });
+      const resetAccentBtn = button('默认紫', 'btn btn-xs btn-outline', () => applyCustomAccent(DEFAULT_ACCENT_HEX));
+      customAccentRow.append(el('span', 'hint', '自定义'), colorNative, accentHex, resetAccentBtn);
+      card.append(customAccentRow);
+
+      const syncAccentUI = (hex) => {
+        const cur = String(hex || DEFAULT_ACCENT_HEX).toLowerCase();
+        swatchBtns.forEach((dot, key) => dot.classList.toggle('swatch-active', key === cur));
+        accentHex.value = String(hex || '').trim();
+        const nh = normalizeHexLocal(hex);
+        if (nh) colorNative.value = nh;
+      };
+
+      card.append(el('div', 'divider'));
+
+      // —— 背景底色（接通 bg_color：默认/纯黑 AMOLED 等预设 + 自定义 Hex + 清除）——
+      card.append(sectionLabel('背景底色'));
+      card.append(el('div', 'hint', '留空使用随深浅模式变化的默认底色；也可选纯黑等纯色底，界面卡片会自动派生层次。'));
+      const bgPalette = el('div', 'palette-grid-5');
+      const bgSwatches = new Map();
+      const applyBg = async (hex) => {
+        const curBg = String(settings().bg_color || '').trim().toLowerCase();
+        if (String(hex || '').toLowerCase() === curBg) { syncBgUI(hex); return; }
+        const ok = await setSetting('bg_color', hex);
+        if (ok) syncBgUI(hex);
+      };
+      BG_PRESETS.forEach((b) => {
+        const item = el('button', 'swatch-item');
+        item.type = 'button';
+        const dot = el('span', 'swatch bg-swatch' + (b.hex ? '' : ' bg-swatch-auto'));
+        if (b.hex) dot.style.background = b.hex;
+        dot.classList.toggle('swatch-active', String(settings().bg_color || '').toLowerCase() === b.hex.toLowerCase());
+        item.title = b.name;
+        item.append(dot, el('span', 'swatch-name', b.name));
+        item.addEventListener('click', () => applyBg(b.hex));
+        bgSwatches.set(b.hex.toLowerCase(), dot);
+        bgPalette.append(item);
+      });
+      card.append(bgPalette);
+
+      const bgRow = el('div', 'custom-color-row');
+      const bgNative = el('input', 'color-input');
+      bgNative.type = 'color';
+      bgNative.title = '自定义背景色';
+      bgNative.value = normalizeHexLocal(settings().bg_color) || (String(settings().theme || 'dark') === 'light' ? '#F7F2FA' : '#141218');
+      const bgHex = hexInput(String(settings().bg_color || ''));
+      bgHex.placeholder = '留空为默认';
+      bgHex.dataset.settingKey = 'bg_color_custom';
+      bgRow.append(el('span', 'hint', '自定义'), bgNative, bgHex, button('恢复默认底色', 'btn btn-xs btn-outline', () => applyBg('')));
+      const applyBgHexInput = () => {
+        const raw = bgHex.value.trim();
+        if (!raw) { applyBg(''); return; }
+        const hex = normalizeHexLocal(raw);
+        if (!hex) {
+          toast('请输入 6 位颜色值，如 #000000', 'error');
+          syncBgUI(settings().bg_color || '');
+          return;
+        }
+        applyBg(hex);
+      };
+      bgNative.addEventListener('input', () => { bgHex.value = bgNative.value; });
+      bgNative.addEventListener('change', () => applyBg(bgNative.value));
+      bgHex.addEventListener('change', applyBgHexInput);
+      bgHex.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); applyBgHexInput(); }
+      });
+      card.append(bgRow);
+
+      const syncBgUI = (hex) => {
+        const cur = String(hex || '').trim().toLowerCase();
+        bgSwatches.forEach((dot, key) => dot.classList.toggle('swatch-active', key === cur));
+        bgHex.value = String(hex || '').trim();
+        const nh = normalizeHexLocal(hex);
+        if (nh) bgNative.value = nh;
+      };
+
       card.append(el('div', 'divider'));
       card.append(sectionLabel('语言'));
       card.append(
@@ -737,13 +937,30 @@ const SETTINGS = (() => {
               sessionStorage.setItem('yunx.resumePage', 'settings');
               if (view.section) sessionStorage.setItem('yunx.settingsSection', String(view.section));
             } catch (_) {}
-            // 切换语言后重新加载界面（DOM 翻译按新语言重新应用）
             window.location.reload();
             return true;
           }
         )
       );
       card.append(el('div', 'hint', '界面语言跟随系统自动切换；也可在此手动指定。'));
+
+      card.append(el('div', 'divider'));
+      card.append(button('恢复默认外观', 'btn btn-sm btn-outline', async () => {
+        const go = ui && ui.confirm
+          ? await ui.confirm({
+              title: '恢复默认外观',
+              body: '将主题色、背景底色和深浅模式恢复为默认设置，语言保持不变。',
+              confirmText: '恢复默认',
+              cancelText: '取消',
+            })
+          : true;
+        if (!go) return;
+        if (!(await setSetting('theme_color', DEFAULT_ACCENT_HEX))) return;
+        if (!(await setSetting('bg_color', ''))) return;
+        if (!(await setSetting('theme', 'dark'))) return;
+        toast('已恢复默认外观', 'success');
+        render();
+      }));
     } else if (sectionId === 'datalog') {
       card.append(sectionLabel('数据目录'));
       card.append(el('div', 'hint', '任务与账号数据保存在：'));
