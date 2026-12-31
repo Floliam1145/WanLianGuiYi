@@ -271,14 +271,16 @@ const SETTINGS = (() => {
         b.disabled = engineBusy;
         btns.append(b);
       } else {
-        const startBusy = !!view.busy[current + ':start'];
         const stopBusy = !!view.busy[current + ':stop'];
-        const toggleLabel = stopBusy ? '停止中…' : startBusy ? '启动中…' : st.running ? '停止' : '启动';
-        const toggleBtn = button(toggleLabel, 'btn btn-sm btn-outline', () => engineAction(current, st.running ? 'stop' : 'start'));
-        toggleBtn.disabled = engineBusy;
+        // 不提供「启动」按钮：下载时任务管理器会自动拉起引擎；仅在引擎运行时提供「停止」
+        if (st.running || stopBusy) {
+          const stopBtn = button(stopBusy ? '停止中…' : '停止', 'btn btn-sm btn-outline', () => engineAction(current, 'stop'));
+          stopBtn.disabled = engineBusy;
+          btns.append(stopBtn);
+        }
         const updateBtn = button(prepareBusy ? '检查中…' : '检查更新', 'btn btn-sm btn-ghost', () => engineAction(current, 'prepare'));
         updateBtn.disabled = engineBusy;
-        btns.append(toggleBtn, updateBtn);
+        btns.append(updateBtn);
       }
       row.append(btns);
       nodes.push(row);
@@ -333,9 +335,6 @@ const SETTINGS = (() => {
         toast('正在准备 ' + engine + '（下载/校验/解压）…', 'info', 4000);
         await invoke('engine_prepare', { engine });
         toast(engine + ' 已就绪', 'success');
-      } else if (action === 'start') {
-        await invoke('engine_start', { engine });
-        toast(engine + ' 已启动', 'success');
       } else if (action === 'stop') {
         await invoke('engine_stop', { engine });
         toast(engine + ' 已停止', 'info');
@@ -595,8 +594,8 @@ const SETTINGS = (() => {
       card.append(sectionLabel('下载引擎'));
       const ENGINE_DESC = {
         builtin: '内置分片引擎：Range 多线程 + 写后校验，服务器不支持 Range 时自动回退单流，无需部署。',
-        aria2: 'Aria2：独立多线程引擎（JSON-RPC 控制），多连接 + 断点续传，适合大文件。',
-        gopeed: 'Gopeed：现代下载库（REST API 控制），支持多协议，可作备用引擎。',
+        aria2: 'Aria2：独立多线程引擎，多连接适合大文件；下载时会自动启动，无需手动启动。',
+        gopeed: 'Gopeed：现代下载库，支持多协议可作备用引擎；下载时会自动启动，无需手动启动。',
       };
       const descHint = el('div', 'hint', ENGINE_DESC[String(settings().engine || 'builtin')] || ENGINE_DESC.builtin);
       const engineStatusBox = el('div', 'stack');

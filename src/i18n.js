@@ -385,6 +385,8 @@ export const EN = {
   "已获取下载链接（免转存）": "Link retrieved (no-save)",
   "复制失败，请手动选中复制": "Copy failed — please select and copy manually",
   "是否下载？": "Download this file?",
+  "Aria2：独立多线程引擎，多连接适合大文件；下载时会自动启动，无需手动启动。": "Aria2: standalone multi-thread engine, great for large files; starts automatically on download (no manual start needed).",
+  "Gopeed：现代下载库，支持多协议可作备用引擎；下载时会自动启动，无需手动启动。": "Gopeed: modern multi-protocol downloader, works as a backup engine; starts automatically on download (no manual start needed).",
   "默认紫": "Default Purple",
   "海洋蓝": "Ocean Blue",
   "翡翠绿": "Emerald",
