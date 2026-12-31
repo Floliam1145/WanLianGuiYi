@@ -86,6 +86,7 @@ const ICON_PATHS = {
   refresh: '<path d="M20 11a8 8 0 1 0-.7 4.3"/><path d="M20 4v7h-7"/>',
   chevronLeft: '<path d="m14.5 6-6 6 6 6"/>',
   chevronRight: '<path d="m9.5 6 6 6-6 6"/>',
+  chevronDown: '<path d="m6 9.5 6 6 6-6"/>',
   arrowUp: '<path d="M12 19V5"/><path d="m6 11 6-6 6 6"/>',
   alert: '<path d="M12 3.5 2.8 20h18.4Z"/><path d="M12 9.5v4.5"/><path d="M12 17.3v.4"/>',
 };
@@ -1344,53 +1345,177 @@ function buildVideoView() {
 
   const streams = Array.isArray(info.streams) ? info.streams : [];
   if (streams.length) {
-    // 多档清晰度时给出明确的画质选择提示；用户点哪一档就下载哪一档
-    const qualityHint = el('div', 'field-label', streams.length > 1 ? '选择画质 / 档位' : '清晰度');
-    frag.append(qualityHint);
-    const list = el('div', 'list list-enter');
-    streams.forEach((stream) => {
-      const row = el('div', 'list-row file-row');
-      const iconBox = el('div', 'file-icon');
-      iconBox.innerHTML = icon('file');
-      row.append(iconBox);
-      const main = el('div', 'list-row-main');
-      main.append(el('div', 'list-row-title', String(stream.label || '默认')));
-      const isDash = String(stream.kind || '') === 'dash' || !!stream.audio_url;
-      main.append(el('div', 'list-row-sub', isDash ? '音视频自动合轨 MP4' : String(stream.kind || 'mp4').toUpperCase()));
-      row.append(main);
-      const actions = el('div', 'file-actions');
-      const btn = button('下载', 'btn btn-sm', async () => {
-        btn.disabled = true;
-        btn.textContent = '已加入';
-        try {
-          const kind = String(stream.kind || 'mp4');
-          const ext = kind === 'hls' ? '.ts' : '.mp4';
-          const safeTitle = String(info.title || 'video').replace(/[\\/:*?"<>|]/g, '_');
-          const safeLabel = String(stream.label || '').replace(/[\\/:*?"<>|]/g, '_').trim();
-          const name = safeLabel ? safeTitle + '_' + safeLabel + ext : safeTitle + ext;
-          await invoke('video_download', {
-            url: String(stream.url),
-            fileName: name,
-            headers: Array.isArray(stream.headers) ? stream.headers : [],
-            saveDir: String((Yunx.state.settings && Yunx.state.settings.save_dir) || ''),
-            engine: String((Yunx.state.settings && Yunx.state.settings.engine) || 'builtin'),
-            threads: currentThreads(),
-            audioUrl: String(stream.audio_url || ''),
-            audioHeaders: Array.isArray(stream.audio_headers) ? stream.audio_headers : [],
-            kind,
+    // 下拉式画质选择卡片：自绘下拉（单档为只读档位条） + 单个下载按钮 + 当前格式说明
+    const panel = el('div', 'card video-dl-panel');
+    panel.append(el('div', 'field-label', '画质选择'));
+
+    const row = el('div', 'video-dl-row');
+    let selectedIdx = 0;
+    if (streams.length > 1) {
+      const wrap = el('div', 'vq-wrap');
+      const trigger = el('button', 'vq-trigger');
+      trigger.type = 'button';
+      trigger.setAttribute('aria-haspopup', 'listbox');
+      trigger.setAttribute('aria-expanded', 'false');
+      trigger.setAttribute('aria-label', '选择画质');
+      const triggerText = el('span', 'vq-trigger-text', String(streams[0].label || '默认'));
+      const chev = el('span', 'vq-chevron');
+      chev.innerHTML = icon('chevronDown');
+      trigger.append(triggerText, chev);
+
+      let menu = null;
+      const onDocClick = (e) => {
+        if (!trigger.isConnected) { closeMenu(); return; }
+        if (menu && (menu.contains(e.target) || trigger.contains(e.target))) return;
+        closeMenu();
+      };
+      const onScrollOrResize = (e) => {
+        if (menu && e.type === 'scroll' && menu.contains(e.target)) return;
+        closeMenu();
+      };
+      const onKeyDown = (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          closeMenu();
+          if (trigger.isConnected) trigger.focus();
+        }
+      };
+      function closeMenu() {
+        if (!menu) return;
+        menu.remove();
+        menu = null;
+        trigger.classList.remove('open');
+        trigger.setAttribute('aria-expanded', 'false');
+        document.removeEventListener('click', onDocClick);
+        document.removeEventListener('keydown', onKeyDown);
+        document.removeEventListener('scroll', onScrollOrResize, true);
+        window.removeEventListener('resize', onScrollOrResize);
+      }
+      const pick = (idx) => {
+        selectedIdx = Math.max(0, Math.min(streams.length - 1, idx));
+        setText(triggerText, String(streams[selectedIdx].label || '默认'));
+        refreshHint();
+        closeMenu();
+      };
+      const openMenu = () => {
+        if (menu) return;
+        menu = el('div', 'vq-menu');
+        menu.setAttribute('role', 'listbox');
+        menu.addEventListener('click', (ev) => ev.stopPropagation());
+        streams.forEach((st, idx) => {
+          const active = idx === selectedIdx;
+          const item = el('button', 'vq-option' + (active ? ' active' : ''));
+          item.type = 'button';
+          item.setAttribute('role', 'option');
+          item.setAttribute('aria-selected', active ? 'true' : 'false');
+          item.append(el('span', 'vq-opt-label', String(st.label || '默认')));
+          const right = el('span', 'vq-opt-right');
+          if (idx === 0) right.append(el('span', 'vq-opt-tag', '最高'));
+          if (active) right.append(el('span', 'vq-opt-check', '✓'));
+          item.append(right);
+          item.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            pick(idx);
           });
-          toast('已加入下载队列：' + name, 'success');
-        } catch (err) {
-          btn.disabled = false;
-          btn.textContent = '下载';
-          toast('下载失败：' + errorText(err), 'error', 4000);
+          menu.append(item);
+        });
+        document.body.append(menu);
+        const rect = trigger.getBoundingClientRect();
+        const menuH = menu.offsetHeight || 160;
+        menu.style.left = Math.max(8, rect.left) + 'px';
+        menu.style.width = rect.width + 'px';
+        if (window.innerHeight - rect.bottom < menuH + 10 && rect.top > menuH + 10) {
+          menu.style.bottom = (window.innerHeight - rect.top + 6) + 'px';
+          menu.style.top = 'auto';
+        } else {
+          menu.style.top = (rect.bottom + 6) + 'px';
+          menu.style.bottom = 'auto';
+        }
+        trigger.classList.add('open');
+        trigger.setAttribute('aria-expanded', 'true');
+        setTimeout(() => {
+          if (menu) document.addEventListener('click', onDocClick);
+        }, 0);
+        document.addEventListener('keydown', onKeyDown);
+        document.addEventListener('scroll', onScrollOrResize, true);
+        window.addEventListener('resize', onScrollOrResize);
+      };
+      trigger.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (menu) closeMenu();
+        else openMenu();
+      });
+      trigger.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          const next = e.key === 'ArrowDown'
+            ? Math.min(streams.length - 1, selectedIdx + 1)
+            : Math.max(0, selectedIdx - 1);
+          pick(next);
         }
       });
-      actions.append(btn);
-      row.append(actions);
-      list.append(row);
+      wrap.append(trigger);
+      row.append(wrap);
+    } else {
+      const staticBox = el('div', 'vq-static');
+      staticBox.textContent = String(streams[0].label || '默认');
+      row.append(staticBox);
+    }
+
+    const hint = el('div', 'hint video-dl-hint');
+    const hintText = el('span', null);
+    hint.append(hintText);
+
+    function formatHintText(st) {
+      if (!st) return '';
+      if (String(st.kind || '') === 'dash' || st.audio_url) return 'DASH 分轨，下载后自动合轨为 MP4';
+      if (String(st.kind || '') === 'hls') return 'HLS 分片流，下载后自动合并';
+      return 'MP4 单文件，音画合一可直接播放';
+    }
+    function refreshHint() {
+      setText(hintText, formatHintText(streams[selectedIdx]));
+    }
+
+    const dlBtn = button('下载', 'btn video-dl-btn', async () => {
+      if (dlBtn.disabled) return;
+      const stream = streams[selectedIdx] || streams[0];
+      if (!stream) return;
+      dlBtn.disabled = true;
+      setText(dlBtn, '已加入');
+      try {
+        const kind = String(stream.kind || 'mp4');
+        const ext = kind === 'hls' ? '.ts' : '.mp4';
+        const safeTitle = String(info.title || 'video').replace(/[\\/:*?"<>|]/g, '_');
+        const safeLabel = String(stream.label || '').replace(/[\\/:*?"<>|]/g, '_').trim();
+        const name = safeLabel ? safeTitle + '_' + safeLabel + ext : safeTitle + ext;
+        await invoke('video_download', {
+          url: String(stream.url),
+          fileName: name,
+          headers: Array.isArray(stream.headers) ? stream.headers : [],
+          saveDir: String((Yunx.state.settings && Yunx.state.settings.save_dir) || ''),
+          engine: String((Yunx.state.settings && Yunx.state.settings.engine) || 'builtin'),
+          threads: currentThreads(),
+          audioUrl: String(stream.audio_url || ''),
+          audioHeaders: Array.isArray(stream.audio_headers) ? stream.audio_headers : [],
+          kind,
+        });
+        toast('已加入下载队列：' + name, 'success');
+      } catch (err) {
+        toast('下载失败：' + errorText(err), 'error', 4000);
+      } finally {
+        // 1.2 秒后恢复可点，方便继续选其它清晰度下载
+        window.setTimeout(() => {
+          if (dlBtn.isConnected) {
+            dlBtn.disabled = false;
+            setText(dlBtn, '下载');
+          }
+        }, 1200);
+      }
     });
-    frag.append(list);
+    row.append(dlBtn);
+    refreshHint();
+    panel.append(row, hint);
+    frag.append(panel);
   }
 
   const images = Array.isArray(info.images) ? info.images : [];

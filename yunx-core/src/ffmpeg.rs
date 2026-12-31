@@ -2,7 +2,7 @@
 //!
 //! - 优先复用已部署的 ffmpeg（数据目录 `ffmpeg/ffmpeg.exe`、旧 `~/.yunx-desktop/ffmpeg/ffmpeg.exe`、`PATH`）；
 //! - 本地没有时自动从 `BtbN/FFmpeg-Builds` 下载 Windows **静态非 shared** 构建（单 `ffmpeg.exe` 自包含、不依赖 dll），
-//!   带 GitHub 镜像回退、zip `PK` 头与大小校验、原子落盘，只在首次使用时下载一次；
+//!   GitHub API 不可用/限流时回退固定发布直链，带 GitHub 镜像回退、zip `PK` 头与大小校验、原子落盘，只在首次使用时下载一次；
 //! - 绝不静默降级为「只下视频轨不带声音」：ffmpeg 准备或合轨失败一律返回明确错误。
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -16,6 +16,8 @@ use std::time::Duration;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const FFMPEG_RELEASE_API: &str = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest";
+const FFMPEG_FALLBACK_ZIP_URL: &str =
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
 static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn ffmpeg_exe_name() -> &'static str {
@@ -92,6 +94,64 @@ pub fn select_ffmpeg_asset(assets: &Value) -> Option<(String, String, u64)> {
         }
     }
     best.map(|(_, n, u, s)| (n, u, s))
+}
+
+/// 构造 `(下载地址, 期望大小)` 候选列表：API 资产（若有）+ 固定 `latest` 直链兜底，各配一个镜像地址并去重。
+/// 纯函数，便于离线单测；`expected_size` 为 0 表示跳过声明大小比对（仍做 `PK` 头与解压校验）。
+fn build_ffmpeg_candidates(
+    api_asset: Option<(String, u64)>,
+    mirror_prefix: Option<&str>,
+) -> Vec<(String, u64)> {
+    let mut sources: Vec<(String, u64)> = Vec::new();
+    if let Some((u, s)) = api_asset {
+        if !u.trim().is_empty() {
+            sources.push((u, s));
+        }
+    }
+    sources.push((FFMPEG_FALLBACK_ZIP_URL.to_string(), 0));
+
+    let mut out: Vec<(String, u64)> = Vec::new();
+    let push_unique = |url: String, size: u64, out: &mut Vec<(String, u64)>| {
+        if !out.iter().any(|(u, _)| u.eq_ignore_ascii_case(&url)) {
+            out.push((url, size));
+        }
+    };
+    for (direct, size) in &sources {
+        push_unique(direct.clone(), *size, &mut out);
+        let mirror = crate::update::mirror_url(direct, mirror_prefix);
+        push_unique(mirror, *size, &mut out);
+    }
+    out
+}
+
+/// 查询 GitHub API 获取 ffmpeg 资产下载地址与声明大小；HTTP 非 2xx（如 403 限流）透传真实原因。
+async fn fetch_ffmpeg_api_asset(api_client: &reqwest::Client, token: &str) -> Result<(String, u64)> {
+    let mut api_req = api_client
+        .get(FFMPEG_RELEASE_API)
+        .header("User-Agent", "YunX-FFmpeg-Installer");
+    let token_trim = token.trim();
+    if !token_trim.is_empty() {
+        api_req = api_req.header("Authorization", format!("Bearer {token_trim}"));
+    }
+    let resp = api_req
+        .send()
+        .await
+        .context("查询 ffmpeg 下载版本失败（GitHub API 连接失败）")?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| body.chars().take(120).collect());
+        return Err(anyhow!("GitHub API 返回 HTTP {status}：{msg}"));
+    }
+    let release: Value =
+        serde_json::from_str(&body).context("解析 ffmpeg 版本信息失败")?;
+    let assets = release.get("assets").cloned().unwrap_or_else(|| Value::Array(Vec::new()));
+    let (_name, url, size) = select_ffmpeg_asset(&assets)
+        .ok_or_else(|| anyhow!("ffmpeg 发布页里没找到 Windows 静态版压缩包"))?;
+    Ok((url, size))
 }
 
 fn run_hidden_status(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
@@ -185,25 +245,25 @@ where
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .build()?;
-    let mut api_req = api_client.get(FFMPEG_RELEASE_API).header("User-Agent", "YunX-FFmpeg-Installer");
-    let token = crate::settings::Settings::load().github_token;
-    let token_trim = token.trim();
-    if !token_trim.is_empty() {
-        api_req = api_req.header("Authorization", format!("Bearer {token_trim}"));
+    let settings = crate::settings::Settings::load();
+    let api_res = fetch_ffmpeg_api_asset(&api_client, &settings.github_token).await;
+    let api_note = match &api_res {
+        Ok(_) => String::new(),
+        Err(e) => format!("{e:#}"),
+    };
+    if let Err(e) = &api_res {
+        eprintln!("[ffmpeg] GitHub API 查询失败，改用固定直链与镜像兜底：{e:#}");
     }
-    let release: Value = api_req
-        .send()
-        .await
-        .context("查询 ffmpeg 下载版本失败（GitHub API 连接失败）")?
-        .json()
-        .await
-        .context("解析 ffmpeg 版本信息失败")?;
-    let assets = release
-        .get("assets")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-    let (_asset_name, dl_url, expected_size) =
-        select_ffmpeg_asset(&assets).ok_or_else(|| anyhow!("ffmpeg 发布页里没找到 Windows 静态版压缩包"))?;
+    let env_mirror = std::env::var("YUNX_MIRROR_PREFIX").ok();
+    let mirror_prefix = env_mirror
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let m = settings.mirror_prefix.trim();
+            if m.is_empty() { None } else { Some(m) }
+        });
+    let candidates = build_ffmpeg_candidates(api_res.ok(), mirror_prefix);
 
     let root = data_root().join("ffmpeg");
     fs::create_dir_all(&root).ok();
@@ -223,19 +283,25 @@ where
 
     let dl_result = async {
         let mut last_err: Option<anyhow::Error> = None;
-        let candidates = [dl_url.clone(), crate::update::mirror_url(&dl_url, None)];
         let mut chosen_zip: Option<PathBuf> = None;
         // 下载与完整性校验放在同一个回退循环内：直连返回 200 坏包（HTML 拦截页/截断流）时也继续试镜像
-        for (idx, url) in candidates.iter().enumerate() {
-            match crate::download::fetch_to_file(url, "ffmpeg.zip", &work, &[], |p| {
-                on_progress(p.downloaded, p.total.unwrap_or(expected_size));
-            })
+        for (idx, (url, expected_size)) in candidates.iter().enumerate() {
+            let expected = *expected_size;
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(180),
+                crate::download::fetch_to_file(url, "ffmpeg.zip", &work, &[], |p| {
+                    on_progress(p.downloaded, p.total.unwrap_or(expected));
+                }),
+            )
             .await
-            {
+            .map_err(|_| anyhow!("下载超时（180 秒未完成）"))
+            .and_then(|r| r);
+            match attempt {
                 Ok(path) => {
                     let meta_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    if expected_size > 0 && meta_len != expected_size {
-                        last_err = Some(anyhow!("ffmpeg 压缩包大小不完整（{meta_len} / {expected_size}）"));
+                    if expected > 0 && meta_len != expected {
+                        last_err = Some(anyhow!("ffmpeg 压缩包大小不完整（{meta_len} / {expected}）"));
+                        let _ = fs::remove_file(&path);
                         continue;
                     }
                     // 只读前 2 字节检查 PK 魔数，避免把上百 MB zip 全读进内存
@@ -249,6 +315,7 @@ where
                         .unwrap_or(false);
                     if !pk_ok {
                         last_err = Some(anyhow!("下载内容不是有效 zip 压缩包"));
+                        let _ = fs::remove_file(&path);
                         continue;
                     }
                     chosen_zip = Some(path);
@@ -256,15 +323,18 @@ where
                 }
                 Err(e) => {
                     eprintln!("[ffmpeg] 第 {} 个下载源失败：{e:#}", idx + 1);
+                    let _ = fs::remove_file(work.join("ffmpeg.zip"));
                     last_err = Some(e);
                 }
             }
         }
         let zip = chosen_zip.ok_or_else(|| {
-            anyhow!(
-                "下载合轨组件 ffmpeg 失败（直连与镜像均失败）：{}",
-                last_err.map(|e| format!("{e:#}")).unwrap_or_default()
-            )
+            let dl_err = last_err.map(|e| format!("{e:#}")).unwrap_or_default();
+            if api_note.is_empty() {
+                anyhow!("下载合轨组件 ffmpeg 失败（直连与镜像均失败）：{dl_err}")
+            } else {
+                anyhow!("下载合轨组件 ffmpeg 失败：{dl_err}；GitHub API 查询亦失败：{api_note}")
+            }
         })?;
 
         let dest = managed_ffmpeg_path();
@@ -387,6 +457,31 @@ mod tests {
         assert_eq!(url, "https://x/good.zip");
         assert_eq!(size, 12345);
         assert!(select_ffmpeg_asset(&json!([])).is_none());
+    }
+
+    #[test]
+    fn build_ffmpeg_candidates_falls_back_to_direct_and_mirror() {
+        let c = build_ffmpeg_candidates(None, Some("https://mirror.example/"));
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0], (FFMPEG_FALLBACK_ZIP_URL.to_string(), 0));
+        assert_eq!(
+            c[1].0,
+            format!("https://mirror.example/{FFMPEG_FALLBACK_ZIP_URL}")
+        );
+
+        // API 资产与固定兜底直链相同时去重，不重复下载同一地址
+        let same_api = Some((FFMPEG_FALLBACK_ZIP_URL.to_string(), 999));
+        let c2 = build_ffmpeg_candidates(same_api, None);
+        assert_eq!(c2.len(), 2);
+        assert_eq!(c2[0].1, 999);
+
+        // API 返回不同 URL 时排最前，并各自带镜像
+        let other_api = Some(("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/other-win64-gpl.zip".into(), 42));
+        let c3 = build_ffmpeg_candidates(other_api, None);
+        assert_eq!(c3.len(), 4);
+        assert_eq!(c3[0].1, 42);
+        assert!(c3[1].0.starts_with(crate::update::MIRROR_PREFIX));
+        assert_eq!(c3[2].0, FFMPEG_FALLBACK_ZIP_URL);
     }
 
     #[tokio::test]
