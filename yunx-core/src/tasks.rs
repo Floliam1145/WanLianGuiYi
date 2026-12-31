@@ -903,6 +903,66 @@ fn fallback_runtime() -> Option<&'static tokio::runtime::Handle> {
 // builtin：复用 download.rs 的分片下载器
 // ---------------------------------------------------------------------------
 
+/// 判断任务请求头是否属于「夸克网盘下载」（同时校验夸克 Referer 与精确 Cookie 键，避免把同源含 __pus/__puus 的 UC 误判进来）。
+fn is_quark_transfer_headers(headers: &[(String, String)]) -> bool {
+    let has_quark_referer = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("referer") && v.trim_start().starts_with("https://pan.quark.cn")
+    });
+    if !has_quark_referer {
+        return false;
+    }
+    let cookie = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    cookie.split(';').any(|kv| {
+        let t = kv.trim();
+        t.starts_with("__puus=") || t.starts_with("__pus=")
+    })
+}
+
+/// 纯函数：把刷新后的会话 Cookie 与夸克 UA 应用到夸克下载 headers（缺失的键补齐）。
+fn apply_refreshed_quark_headers(headers: &[(String, String)], fresh_cookie: &str) -> Vec<(String, String)> {
+    let mut out = headers.to_vec();
+    let mut has_cookie = false;
+    let mut has_ua = false;
+    for (k, v) in out.iter_mut() {
+        if k.eq_ignore_ascii_case("cookie") {
+            *v = fresh_cookie.to_string();
+            has_cookie = true;
+        } else if k.eq_ignore_ascii_case("user-agent") {
+            *v = crate::quark::API_UA.to_string();
+            has_ua = true;
+        }
+    }
+    if !has_cookie {
+        out.push(("Cookie".to_string(), fresh_cookie.to_string()));
+    }
+    if !has_ua {
+        out.push(("User-Agent".to_string(), crate::quark::API_UA.to_string()));
+    }
+    out
+}
+
+/// 下载发起前刷新夸克会话 `__puus`（内置 / aria2 / gopeed 通用；412 重试与兜底每次调用本模块函数也会重新刷新）。
+///
+/// 只有同时满足「Referer 为 pan.quark.cn 且 Cookie 含精确 `__pus=`/`__puus=` 键」才判定为夸克任务：
+/// 同源的 UC Cookie 也含 `__pus`/`__puus`（Referer 为 drive.uc.cn），绝不能把 UC Cookie 发到夸克接口。
+/// 刷新失败回退原 Cookie，绝不因此让下载任务直接失败。
+async fn fresh_headers_for_transfer(headers: &[(String, String)]) -> Vec<(String, String)> {
+    if !is_quark_transfer_headers(headers) {
+        return headers.to_vec();
+    }
+    let cookie = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let fresh_cookie = crate::quark::refresh_session(&cookie).await.unwrap_or(cookie);
+    apply_refreshed_quark_headers(headers, &fresh_cookie)
+}
+
 /// 内置分片下载：先下到保存目录下的临时 staging 目录，完成后移动到「同名自动编号」的最终路径。
 ///
 /// 用 staging 目录的原因：`download.rs` 的分片文件按 `.{file_name}.part{i}` 命名，
@@ -922,7 +982,7 @@ async fn builtin_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Resu
 
     let flat = flat_file_name(&rec.data.task.name);
     let url = rec.data.task.url.clone();
-    let headers = rec.data.headers.clone();
+    let headers = fresh_headers_for_transfer(&rec.data.headers).await;
     let threads = rec.data.threads.clamp(1, 16384) as usize;
 
     let result = download::fetch_to_file_parallel(
@@ -980,11 +1040,12 @@ async fn aria2_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Result
     let engine = aria2::Aria2::shared().await.map_err(|e| {
         anyhow::Error::new(EngineUnavailable(format!("aria2 引擎不可用：{e:#}")))
     })?;
+    let fresh_headers = fresh_headers_for_transfer(&rec.data.headers).await;
     let gid = engine
         .add_uri_with_threads(
             &rec.data.task.url,
             &flat,
-            &rec.data.headers,
+            &fresh_headers,
             Some(&dir),
             rec.data.threads,
         )
@@ -1030,11 +1091,12 @@ async fn gopeed_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Resul
     let engine = gopeed::Gopeed::shared().await.map_err(|e| {
         anyhow::Error::new(EngineUnavailable(format!("gopeed 引擎不可用：{e:#}")))
     })?;
+    let fresh_headers = fresh_headers_for_transfer(&rec.data.headers).await;
     let external_id = engine
         .add_task_with_threads(
             &rec.data.task.url,
             &flat,
-            &rec.data.headers,
+            &fresh_headers,
             Some(&dir),
             rec.data.threads,
         )
@@ -2046,6 +2108,39 @@ mod tests {
         assert!(!manager.retry(99999));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quark_transfer_headers_never_touch_uc_or_substring_keys() {
+        let uc = vec![
+            ("Cookie".to_string(), "__pus=UC_PUS; __puus=UC_PUUS".to_string()),
+            ("User-Agent".to_string(), "UC-Agent".to_string()),
+            ("Referer".to_string(), "https://drive.uc.cn/".to_string()),
+        ];
+        assert!(!is_quark_transfer_headers(&uc), "UC Cookie 含 __pus/__puus 但 Referer 是 drive.uc.cn，绝不能判为夸克");
+
+        // 普通直链无 Referer 但 Cookie 含同名键也不触发
+        let direct_with_cookie = vec![
+            ("Cookie".to_string(), "foo__pus=1; __puus=2".to_string()),
+        ];
+        assert!(!is_quark_transfer_headers(&direct_with_cookie));
+
+        // 夸克 Referer 正确但键名只是子串包含（foo__pus=）→ 不触发
+        let sub_key = vec![
+            ("Cookie".to_string(), "foo__pus=abc".to_string()),
+            ("Referer".to_string(), "https://pan.quark.cn/".to_string()),
+        ];
+        assert!(!is_quark_transfer_headers(&sub_key));
+
+        // 真正的夸克任务：通过判定，并正确替换 Cookie / UA（含缺 UA 补齐）
+        let q = vec![
+            ("Cookie".to_string(), "__pus=QP; __puus=QPU".to_string()),
+            ("Referer".to_string(), "https://pan.quark.cn/".to_string()),
+        ];
+        assert!(is_quark_transfer_headers(&q));
+        let applied = apply_refreshed_quark_headers(&q, "__pus=QP; __puus=FRESH");
+        assert_eq!(applied.iter().find(|(k, _)| k == "Cookie").unwrap().1, "__pus=QP; __puus=FRESH");
+        assert_eq!(applied.iter().find(|(k, _)| k == "User-Agent").unwrap().1, crate::quark::API_UA);
     }
 
     #[test]

@@ -185,6 +185,49 @@ impl AccountStore {
         persist_active(&self.active_path, &inner.active);
     }
 
+    /// 会话自动刷新后的 Cookie 回写（用于夸克 `__puus` 自动续期落库）。
+    ///
+    /// 并发与重登保护（用长效主票据 `__pus` 作「同一会话」不变量）：
+    /// - 优先定位 `cookie == request_cookie` 的账号；若并发刷新已先写过一次（`cookie` 已变但 `__pus` 未变），
+    ///   则回退到该平台当前活跃账号，只要 `__pus` 相同就视为同一登录会话继续合并最新 `__puus`/`__pus` 到**库中当前 Cookie**
+    ///   （配合上层刷新串行锁按请求顺序落库，保证库里留下的始终是后签发的新票据，且不回退其它字段）；
+    /// - 若 `__pus` 已变（用户刚手动重新登录 / 换了账号），说明不是同一个登录会话，旧会话迟到的回写直接拒绝，绝不覆盖。
+    pub fn update_cookie_from_session(&self, platform: &str, request_cookie: &str, new_cookie: &str) -> bool {
+        let key = normalize_platform(platform);
+        if key.is_empty() || new_cookie.trim().is_empty() || request_cookie.trim().is_empty() {
+            return false;
+        }
+        let mut inner = self.lock();
+        let mut idx = inner
+            .accounts
+            .iter()
+            .position(|a| a.platform == key && a.cookie == request_cookie);
+        if idx.is_none() {
+            let active_id = inner.active.get(&key).cloned();
+            idx = active_id.and_then(|id| inner.accounts.iter().position(|a| a.platform == key && a.id == id));
+        }
+        let Some(pos) = idx else { return false };
+
+        let cur_cookie = inner.accounts[pos].cookie.clone();
+        let pus_cur = cookie_field(&cur_cookie, "__pus");
+        let pus_new = cookie_field(new_cookie, "__pus");
+        let same_session = match (pus_cur.as_deref(), pus_new.as_deref()) {
+            (Some(a), Some(b)) if !a.is_empty() && a == b => true,
+            _ => cur_cookie == request_cookie,
+        };
+        if !same_session {
+            return false;
+        }
+
+        let merged = merge_pair_into_cookie(&cur_cookie, new_cookie, "__puus");
+        let merged = merge_pair_into_cookie(&merged, new_cookie, "__pus");
+        if merged == cur_cookie {
+            return false;
+        }
+        inner.accounts[pos].cookie = merged;
+        persist_accounts(&self.accounts_path, &inner.accounts)
+    }
+
     /// 删除某平台账号：`account_id` 为空时删除该平台全部账号；
     /// 否则只删指定 id（若删的是活跃账号，活跃指针回退到同平台其它账号）。
     pub fn remove(&self, platform: &str, account_id: Option<&str>) {
@@ -260,6 +303,37 @@ impl AccountStore {
 
 // ---------------------------------------------------------------- 内部工具
 
+fn cookie_field(cookie: &str, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    for kv in cookie.split(';') {
+        let t = kv.trim();
+        if let Some(rest) = t.strip_prefix(&prefix) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn merge_pair_into_cookie(base: &str, from: &str, name: &str) -> String {
+    let Some(val) = cookie_field(from, name) else { return base.to_string() };
+    if val.is_empty() {
+        return base.to_string();
+    }
+    let prefix = format!("{name}=");
+    let kv_new = format!("{name}={val}");
+    let mut parts: Vec<String> = base
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(p) = parts.iter().position(|x| x.starts_with(&prefix)) {
+        parts[p] = kv_new;
+    } else {
+        parts.push(kv_new);
+    }
+    parts.join("; ")
+}
+
 /// 平台名归一化：去首尾空白 + 转大写（Kotlin 用 DriveId 枚举名，全大写）。
 fn normalize_platform(platform: &str) -> String {
     platform.trim().to_ascii_uppercase()
@@ -327,13 +401,25 @@ fn load(accounts_path: &Path, active_path: &Path) -> (Vec<Account>, BTreeMap<Str
     (accounts, active)
 }
 
-fn persist_accounts(path: &Path, accounts: &[Account]) {
+/// 原子写 accounts.json：先写同目录临时文件再 rename 替换，避免覆盖写中途退出留下半截 JSON 导致下次启动丢全部账号。
+/// 返回是否真正写盘成功。
+fn persist_accounts(path: &Path, accounts: &[Account]) -> bool {
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
     }
-    if let Ok(text) = serde_json::to_string_pretty(accounts) {
-        let _ = std::fs::write(path, text);
+    let Ok(text) = serde_json::to_string_pretty(accounts) else { return false };
+    let tmp = path.with_extension("json.tmp-write");
+    if std::fs::write(&tmp, text).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
     }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 fn persist_active(path: &Path, active: &BTreeMap<String, String>) {
@@ -353,6 +439,60 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn session_cookie_writeback_same_session_concurrent_and_relogin_guard() {
+        let dir = std::env::temp_dir().join(format!("yunx-acc-puus-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ap = dir.join("accounts.json");
+        let actp = dir.join("accounts_active.json");
+        let store = AccountStore::from_paths(ap.clone(), actp.clone());
+
+        store.set(Account {
+            id: "q-1".into(), platform: "QUARK".into(), nickname: "夸克账号".into(),
+            cookie: "__pus=P1; __puus=OLD; other=keep".into(), access_token: "".into(), updated_at: 111,
+        });
+        let orig_updated = store.list("QUARK")[0].updated_at;
+
+        // 1) 并发刷新 A 先回写（request_cookie 为 OLD）
+        assert!(store.update_cookie_from_session("QUARK", "__pus=P1; __puus=OLD; other=keep", "__pus=P1; __puus=NEW_A; other=keep"));
+        // 并发刷新 B 后发完（request_cookie 仍是旧 OLD）：__pus 相同属同一会话 → 合并进当前 Cookie 得 NEW_B，不丢最新票据
+        assert!(store.update_cookie_from_session("QUARK", "__pus=P1; __puus=OLD; other=keep", "__pus=P1; __puus=NEW_B; other=keep"));
+        let after = &store.list("QUARK")[0];
+        assert_eq!(after.id, "q-1");
+        assert_eq!(after.nickname, "夸克账号");
+        assert_eq!(after.cookie, "__pus=P1; __puus=NEW_B; other=keep");
+        assert_eq!(after.updated_at, orig_updated, "自动续期不改手动登录时间戳");
+        let disk: Vec<Account> = serde_json::from_str(&std::fs::read_to_string(&ap).unwrap()).unwrap();
+        assert_eq!(disk[0].cookie, "__pus=P1; __puus=NEW_B; other=keep");
+
+        // 2) 用户手动重新登录（__pus 变为 P2）：旧会话迟到回写必须被拒绝
+        store.set(Account {
+            id: "q-1".into(), platform: "QUARK".into(), nickname: "夸克账号".into(),
+            cookie: "__pus=P2; __puus=MANUAL_NEW".into(), access_token: "".into(), updated_at: 222,
+        });
+        assert!(!store.update_cookie_from_session("QUARK", "__pus=P1; __puus=OLD", "__pus=P1; __puus=OLD_SESSION_LATE"));
+        assert_eq!(store.list("QUARK")[0].cookie, "__pus=P2; __puus=MANUAL_NEW");
+
+        // 3) 多账号隔离：第二账号 B 为 active 时，旧账号 A 的迟到会话回写不得改动 B
+        store.set(Account {
+            id: "q-b".into(), platform: "QUARK".into(), nickname: "夸克小号".into(),
+            cookie: "__pus=PB; __puus=B_PUUS".into(), access_token: "".into(), updated_at: 333,
+        });
+        // 精确匹配 request_cookie 命中的是 A：只允许更新 A，绝不能动 active 账号 B
+        assert!(store.update_cookie_from_session("QUARK", "__pus=P2; __puus=MANUAL_NEW", "__pus=P2; __puus=FOR_A"));
+        assert_eq!(store.list("QUARK").iter().find(|a| a.id == "q-b").unwrap().cookie, "__pus=PB; __puus=B_PUUS");
+        assert_eq!(store.list("QUARK").iter().find(|a| a.id == "q-1").unwrap().cookie, "__pus=P2; __puus=FOR_A");
+        // 若 A 的 Cookie 已再次变化使精确匹配失败，fallback 到 active B 时因 __pus 不同必须拒绝，不污染 B
+        assert!(!store.update_cookie_from_session("QUARK", "__pus=P1; __puus=REMOVED_OLD", "__pus=P1; __puus=STALE_P1"));
+        assert_eq!(store.list("QUARK").iter().find(|a| a.id == "q-b").unwrap().cookie, "__pus=PB; __puus=B_PUUS");
+        assert_eq!(store.list("QUARK").iter().find(|a| a.id == "q-1").unwrap().cookie, "__pus=P2; __puus=FOR_A");
+
+        // 3) 相同/空值不写盘
+        assert!(!store.update_cookie_from_session("QUARK", "x", "   "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     /// 每个用例一个独立临时目录，避免并行跑测试时互相踩文件。
     fn temp_store() -> (AccountStore, PathBuf) {

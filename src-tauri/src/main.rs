@@ -147,14 +147,17 @@ async fn pan_prepare_link(
         )
         .await
         {
-            Ok((file, url, _cleanup)) => Ok(serde_json::json!({
-                "name": file.name,
-                "size": file.size,
-                "url": url,
-                "platform": platform,
-                "noSave": false,
-                "headers": download_headers(&platform, &cookie),
-            })),
+            Ok((file, url, _cleanup)) => {
+                let dl_cookie = yunx_core::quark::prepare_download_session(&cookie).await;
+                Ok(serde_json::json!({
+                    "name": file.name,
+                    "size": file.size,
+                    "url": url,
+                    "platform": platform,
+                    "noSave": false,
+                    "headers": download_headers(&platform, &dl_cookie),
+                }))
+            },
             Err(e) => Err(serde_json::json!({
                 "message": format!("{e}"),
                 "canRetryNoSave": true,
@@ -172,13 +175,18 @@ async fn pan_prepare_link(
                     })
                     .to_string()
                 })?;
+        let dl_cookie = if is_quark {
+            yunx_core::quark::prepare_download_session(&cookie).await
+        } else {
+            cookie.clone()
+        };
         Ok(serde_json::json!({
             "name": file.name,
             "size": file.size,
             "url": url,
             "platform": platform,
             "noSave": is_quark && (force_no_save || no_save_setting),
-            "headers": download_headers(&platform, &cookie),
+            "headers": download_headers(&platform, &dl_cookie),
         }))
     }
 }
@@ -259,6 +267,13 @@ async fn pan_download(
     let (file, url) = yunx_core::pan_dispatch::share_link(&share_url, &cookie, &pdir_fid, file_index)
         .await
         .map_err(|e| e.to_string())?;
+    let platform_str = platform_of_url(&share_url).unwrap_or_default();
+    let dl_cookie = if platform_str == "quark" {
+        yunx_core::quark::prepare_download_session(&cookie).await
+    } else {
+        cookie.clone()
+    };
+    let dl_headers = download_headers(&platform_str, &dl_cookie);
     let dir = if save_dir.trim().is_empty() {
         std::env::temp_dir().join("yunx-rs")
     } else {
@@ -269,7 +284,7 @@ async fn pan_download(
             .await
             .map_err(|e| e.to_string())?;
         let gid = aria
-            .add_uri(&url, &file.name, &[], Some(dir.as_path()))
+            .add_uri(&url, &file.name, &dl_headers, Some(dir.as_path()))
             .await
             .map_err(|e| e.to_string())?;
         loop {
@@ -292,7 +307,7 @@ async fn pan_download(
             &url,
             &file.name,
             &dir,
-            &[],
+            &dl_headers,
             threads.clamp(1, 2048) as usize,
             |p| emit_progress(&app, &file.name, p.downloaded, p.total),
         )
@@ -321,7 +336,11 @@ async fn download(
 
 /// 各网盘 CDN 直链下载需要的请求头（对齐 Kotlin 每平台 (url, headers)）。
 fn download_headers(platform: &str, cookie: &str) -> Vec<(String, String)> {
-    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+    let ua = if platform.eq_ignore_ascii_case("quark") {
+        yunx_core::quark::API_UA
+    } else {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+    };
     let mut h = vec![("User-Agent".to_string(), ua.to_string())];
     if !cookie.is_empty() {
         h.push(("Cookie".to_string(), cookie.to_string()));
@@ -506,7 +525,12 @@ async fn cloud_download(
     let url = yunx_core::cloud::download_link(&platform, &cookie, &fid)
         .await
         .map_err(|e| e.to_string())?;
-    let headers = download_headers(&platform, &cookie);
+    let dl_cookie = if platform.eq_ignore_ascii_case("quark") {
+        yunx_core::quark::prepare_download_session(&cookie).await
+    } else {
+        cookie
+    };
+    let headers = download_headers(&platform, &dl_cookie);
     mgr.add(url, file_name, headers, save_dir, engine, threads)
         .await
         .map_err(|e| e.to_string())
@@ -523,7 +547,12 @@ async fn cloud_download_link(
     let url = yunx_core::cloud::download_link(&platform, &cookie, &fid)
         .await
         .map_err(|e| e.to_string())?;
-    let headers = download_headers(&platform, &cookie);
+    let dl_cookie = if platform.eq_ignore_ascii_case("quark") {
+        yunx_core::quark::prepare_download_session(&cookie).await
+    } else {
+        cookie
+    };
+    let headers = download_headers(&platform, &dl_cookie);
     Ok(serde_json::json!({ "url": url, "headers": headers }))
 }
 
@@ -2019,7 +2048,15 @@ fn main() {
                 let _ = handle.emit("task-updated", serde_json::json!({ "task": t }));
             }));
             app.manage(mgr);
-            app.manage(Arc::new(yunx_core::accounts::AccountStore::new()));
+            let account_store = Arc::new(yunx_core::accounts::AccountStore::new());
+            // 夸克 `__puus`/`__pus` 滚动续期自动落库（同 `__pus` 会话内合并最新票据；手动重登后 `__pus` 变化则拒绝旧会话回写）
+            {
+                let store_for_sink = account_store.clone();
+                yunx_core::quark::set_cookie_sink(move |merged, request_cookie| {
+                    store_for_sink.update_cookie_from_session("QUARK", request_cookie, merged);
+                });
+            }
+            app.manage(account_store);
             app.manage(Arc::new(yunx_core::login::LoginHub::new()));
 
             // 启动时恢复上次记住的窗口尺寸（首次启动用配置文件默认 480x900）
