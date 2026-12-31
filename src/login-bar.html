@@ -54,6 +54,10 @@
     }
     document.getElementById('cancel').addEventListener('click', cancel);
     const doneBtn = document.getElementById('done');
+    // 只有 token 型平台（localStorage 存凭证、需手动确认）需要「已完成登录」；Cookie 型自动识别
+    if (doneBtn && ['pan123', 'xunlei'].indexOf(platform.toLowerCase()) === -1) {
+      doneBtn.style.display = 'none';
+    }
     if (doneBtn) {
       doneBtn.addEventListener('click', async () => {
         if (!invoke) return;

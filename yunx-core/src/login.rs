@@ -112,24 +112,26 @@ impl LoginHub {
 
     /// 登录窗口抓到 Cookie 后调用：置为 `LoggedIn` 并保存 Cookie。
     ///
-    /// 只有仍在 `Waiting` 的会话会被采纳；对已结束会话的迟到回调直接忽略（不覆盖已有结果）。
-    /// Cookie 会去首尾空白；空 Cookie 视为失败（防止把空串当登录成功写进账号库）。
-    pub fn complete(&self, session_id: &str, cookie: String) {
+    /// 返回 `true` 当且仅当会话存在、仍处于 `Waiting` 且凭据非空并成功转为 `LoggedIn`。
+    /// 只有仍在 `Waiting` 的会话会被采纳；对已结束会话的迟到回调直接忽略（不覆盖已有结果）并返回 `false`。
+    /// Cookie 会去首尾空白；空 Cookie 置为 `Failed`（防止把空串当登录成功写进账号库）并返回 `false`。
+    pub fn complete(&self, session_id: &str, cookie: String) -> bool {
         let cookie = cookie.trim().to_string();
         let mut sessions = self.lock();
         let Some(session) = sessions.get_mut(session_id) else {
-            return;
+            return false;
         };
         if !session.status.is_waiting() {
-            return;
+            return false;
         }
         if cookie.is_empty() {
             session.cookie.clear();
             session.status = LoginStatus::Failed("登录凭据为空".to_string());
-            return;
+            return false;
         }
         session.cookie = cookie;
         session.status = LoginStatus::LoggedIn;
+        true
     }
 
     /// 登录窗口提取失败（没装浏览器、端口被占、抓不到凭证等）时调用。
@@ -152,10 +154,7 @@ impl LoginHub {
         });
     }
 
-    /// 用户取消 / 关闭登录窗口时调用：等待中的会话置为 `Closed`。
-    ///
-    /// 已出结果（`LoggedIn` 等）的会话保持原状态，避免前端关窗动作把成功结果冲掉。
-    /// 取当前仍在等待的会话 id（顶栏「已完成登录」用）。
+    /// 取任意一个仍在等待的会话 id（兼容查询接口；顶栏完成登录已改用绑定当前视图的会话 id）。
     pub fn waiting_session_id(&self) -> Option<String> {
         let sessions = self.lock();
         sessions
@@ -175,6 +174,7 @@ impl LoginHub {
         }
     }
 
+    /// 用户取消 / 关闭登录窗口时调用：等待中的会话置为 `Closed`（已出结果的不变）。
     pub fn cancel(&self, session_id: &str) {
         let mut sessions = self.lock();
         if let Some(session) = sessions.get_mut(session_id) {
@@ -201,11 +201,265 @@ fn new_session_id(platform: &str) -> String {
     format!("login-{}-{}-{seq}", platform.to_ascii_lowercase(), now_ms())
 }
 
-fn now_ms() -> u64 {
+/// 当前 Unix 毫秒时间戳（系统时钟异常早于 1970 时返回 0）。
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// 桥接 Cookie 名：页面桥接脚本把 localStorage token 编码写入它，Rust 侧读取后立即删除。
+pub const LOGIN_CRED_COOKIE: &str = "yunx_login_cred";
+
+/// 桥接 Cookie value（encodeURIComponent 后全 ASCII，字节数 == 字符串长度）的安全上限：
+/// Chromium 单条 Cookie 上限约 4096 字节，预留名称与属性开销后取 3500，超出则不写入并明确失败。
+pub const LOGIN_BRIDGE_MAX_PAYLOAD: usize = 3500;
+
+/// 桥接凭证时间戳新鲜度窗口：允许 15 秒时钟正偏差，且不得早于当前时间 60 秒。
+const BRIDGE_TS_FUTURE_SKEW_MS: u64 = 15_000;
+const BRIDGE_TS_MAX_AGE_MS: u64 = 60_000;
+
+/// 生成指定平台的登录桥接脚本（仅主 frame 注入）。
+///
+/// 仅 token 平台（[`is_token_platform`]）返回 `Some`；Cookie 型平台返回 `None`（不注入，避免
+/// 页面 localStorage 里恰好有 `token` 时写入大 Cookie 污染 `login_poll` 收集的 Cookie 串）。
+///
+/// 安全与可靠性约束（对应复核 #1/#2/#3/#4/#8）：
+/// - 只放本平台必要字段（123 仅 `authorToken`；迅雷为 `credentials_` 前缀对应 JSON 对象），
+///   不附带整段 `document.cookie` 快照（迅雷仅取 `deviceid` 单键值），也不按 localStorage 键名随意拼凭据；
+/// - Cookie 带 `Secure; SameSite=Strict; path=/; max-age=120`；
+/// - 不做 `last` 内存去重：每次 `publish` 都实际重写 Cookie（刷新 max-age）并读回校验，
+///   内存 `activeNonce` 只记录「用户已点过按钮」的目标 nonce；
+/// - 只有 `publish(nonce)` 收到非空 nonce 后才写入；无候选 token 或编码后超 3500 字节时主动
+///   删除桥接 Cookie 并返回 `false`（绝不硬切键值对，也不留下旧 Cookie 冒充新凭证）。
+pub fn login_bridge_script(platform: &str) -> Option<String> {
+    let up = normalize_platform(platform);
+    if !is_token_platform(&up) {
+        return None;
+    }
+    Some(
+        LOGIN_BRIDGE_JS_TEMPLATE
+            .replace("__YUNX_PLATFORM__", &up)
+            .replace("__YUNX_MAX_LEN__", &LOGIN_BRIDGE_MAX_PAYLOAD.to_string()),
+    )
+}
+
+const LOGIN_BRIDGE_JS_TEMPLATE: &str = r#"(function(){
+  if (window.top !== window) { return; }
+  var COOKIE = 'yunx_login_cred';
+  var MAX_LEN = __YUNX_MAX_LEN__;
+  var PLATFORM = '__YUNX_PLATFORM__';
+  var activeNonce = '';
+  function attrs(maxAge) {
+    return '; path=/; max-age=' + maxAge + '; Secure; SameSite=Strict';
+  }
+  function clearCookie() {
+    try { document.cookie = COOKIE + '=' + attrs(0); } catch (e) {}
+  }
+  function norm(v) {
+    if (v == null) return '';
+    var s = String(v).trim();
+    if (s.length > 1 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
+      try { var p = JSON.parse(s); if (typeof p === 'string') return p.trim(); } catch (e) {}
+    }
+    if (s.charAt(0) === '{') {
+      try {
+        var o = JSON.parse(s);
+        if (o && typeof o === 'object') {
+          var cand = o.token || o.access_token || o.accessToken || o.authorToken || o.value;
+          if (typeof cand === 'string' && cand) return cand.trim();
+        }
+      } catch (e) {}
+    }
+    return s;
+  }
+  function firstKey(keys) {
+    for (var i = 0; i < keys.length; i++) {
+      try {
+        var raw = localStorage.getItem(keys[i]);
+        if (raw) { var v = norm(raw); if (v) return v; }
+      } catch (e) {}
+    }
+    return '';
+  }
+  function validToken(s) {
+    if (typeof s !== 'string') return false;
+    s = s.replace(/^\s+|\s+$/g, '');
+    return s.length >= 16 && s.length <= 16384 && s !== 'null' && s !== 'undefined' && /^[A-Za-z0-9._~+\/=-]+$/.test(s);
+  }
+  function readFields() {
+    if (PLATFORM === 'PAN123') {
+      var t = firstKey(['authorToken']);
+      return validToken(t) ? { authorToken: t } : null;
+    }
+    if (PLATFORM === 'XUNLEI') {
+      // 对齐上游 XunleiWebCredential.READ_SCRIPT：current_sub 选 credentials_Xqp0kJBXWhwaTpB6，
+      // 补未过期 captcha_token 与 deviceid Cookie 里的 device_id，并标记 web 通道
+      var CLIENT_ID = 'Xqp0kJBXWhwaTpB6';
+      var STORAGE_KEY = 'credentials_' + CLIENT_ID;
+      var CAPTCHA_KEY = 'captcha_' + CLIENT_ID;
+      try {
+        var sub = localStorage.getItem('current_sub');
+        var raw = sub ? localStorage.getItem(STORAGE_KEY + '@' + sub) : localStorage.getItem(STORAGE_KEY);
+        if (!raw) return null;
+        var data = JSON.parse(raw);
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+        if (sub && data.sub && String(data.sub) !== sub) return null;
+        if (!data.access_token && data.accessToken) data.access_token = data.accessToken;
+        if (!validToken(data.access_token)) return null;
+        try {
+          var c = JSON.parse(localStorage.getItem(CAPTCHA_KEY) || '{}');
+          if (c && c.token && Date.parse(c.expires_at) > Date.now()) data.captcha_token = c.token;
+        } catch (e) {}
+        try {
+          var all = (document.cookie || '').split(';');
+          for (var i = 0; i < all.length; i++) {
+            var item = all[i].replace(/^\s+|\s+$/g, '');
+            if (item.indexOf('deviceid=') !== 0) continue;
+            var d = decodeURIComponent(item.slice(9));
+            data.device_id = (d.indexOf('.') > -1 && d.length > 32) ? d.split('.')[1].slice(0, 32) : d;
+            break;
+          }
+        } catch (e) {}
+        data.channel = 'web';
+        data.client_id = CLIENT_ID;
+        return { cred: data };
+      } catch (e) { return null; }
+    }
+    var g = firstKey(['token', 'access_token']);
+    return validToken(g) ? { token: g } : null;
+  }
+  function cookiePresent(expectedValue) {
+    try {
+      var all = (document.cookie || '').split(';');
+      var prefix = COOKIE + '=';
+      for (var i = 0; i < all.length; i++) {
+        var s = all[i].replace(/^\s+|\s+$/g, '');
+        if (s.indexOf(prefix) === 0 && s.slice(prefix.length) === expectedValue) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+  function publish(nonce) {
+    try {
+      if (typeof nonce === 'string' && nonce) { activeNonce = nonce; }
+      if (!activeNonce) return false;
+      var fields = readFields();
+      if (!fields) { clearCookie(); return false; }
+      fields.nonce = activeNonce;
+      fields.ts = Date.now();
+      var payload = encodeURIComponent(JSON.stringify(fields));
+      if (payload.length > MAX_LEN) { clearCookie(); return false; }
+      document.cookie = COOKIE + '=' + payload + attrs(120);
+      return cookiePresent(payload);
+    } catch (e) { return false; }
+  }
+  window.__yunxPublishCred = publish;
+  window.__yunxClearCred = function() { activeNonce = ''; clearCookie(); };
+  clearCookie();
+  publish();
+  setInterval(function() { if (activeNonce) publish(activeNonce); }, 1000);
+  window.addEventListener('storage', function() {
+    if (activeNonce) setTimeout(function() { publish(activeNonce); }, 50);
+  });
+})();"#;
+
+/// 把桥接 Cookie 里的 JSON 对象组装成账号凭据串（存到 `Account.cookie`）。
+///
+/// 专属平台找不到本平台 token 时直接返回 `None`（绝不回退 generic 造出「假成功」凭据）：
+/// - 123：`authorToken=<JWT>`（只认 `authorToken`，不回退 generic `token`）；
+/// - 光鸭 / 蓝奏优享：裸 access token（保留给手动/兼容路径）；
+/// - 迅雷：`credentials_<clientId>` 解析出的完整 JSON（`XunleiCredential::parse` 原生识别，
+///   保留 `access_token` / `device_id` / `captcha_token` / `client_id` 等字段）。
+pub fn login_credential_from_report(platform: &str, v: &serde_json::Value) -> Option<String> {
+    let up = normalize_platform(platform);
+    let get = |key: &str| -> String {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().trim_matches('"').trim().to_string())
+            .unwrap_or_default()
+    };
+    let first_of = |names: &[&str]| -> Option<String> {
+        for name in names {
+            let val = get(name);
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+        None
+    };
+    match up.as_str() {
+        "PAN123" => {
+            let t = get("authorToken");
+            if !valid_token_str(&t) {
+                return None;
+            }
+            Some(format!("authorToken={t}"))
+        }
+        "GUANGYA" | "ILANZOU" => first_of(&["access_token", "accessToken", "token"]),
+        "XUNLEI" => {
+            if let Some(cred) = v.get("cred").filter(|c| c.is_object()) {
+                if !xunlei_has_valid_access_token(cred) {
+                    return None;
+                }
+                return serde_json::to_string(cred).ok();
+            }
+            let t = first_of(&["access_token", "accessToken"])?;
+            if !valid_token_str(&t) {
+                return None;
+            }
+            Some(format!("access_token={t}"))
+        }
+        _ => {
+            let t = first_of(&["token"])?;
+            valid_token_str(&t).then_some(t)
+        }
+    }
+}
+
+/// 与上游 XunleiWebCredential.isValidToken 一致：16~16384 字符、合法 JWT/Base64 字符集、非占位串。
+pub fn valid_token_str(s: &str) -> bool {
+    let s = s.trim();
+    (16..=16384).contains(&s.len())
+        && s != "null"
+        && s != "undefined"
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '+' | '/' | '=' | '-')
+        })
+}
+
+fn xunlei_has_valid_access_token(v: &serde_json::Value) -> bool {
+    ["access_token", "accessToken"]
+        .iter()
+        .filter_map(|k| v.get(*k).and_then(|x| x.as_str()))
+        .any(valid_token_str)
+}
+
+/// 校验桥接 Cookie 解码后的 JSON 是否属于本次点击（nonce 匹配、时间戳新鲜），再组装凭据。
+///
+/// nonce 由 `login_complete` 每次点击新生成，只有本次点击后的 `publish(nonce)` 写入的 Cookie
+/// 才能通过校验；从其他域/历史页面残留的同名旧 Cookie 即使还存在也绝不会被误收。
+pub fn credential_from_bridge_value(
+    platform: &str,
+    v: &serde_json::Value,
+    expected_nonce: &str,
+    now_ms: u64,
+) -> Option<String> {
+    if expected_nonce.is_empty() {
+        return None;
+    }
+    let nonce = v.get("nonce").and_then(|x| x.as_str()).unwrap_or("");
+    if nonce != expected_nonce {
+        return None;
+    }
+    let ts = v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0);
+    if ts > now_ms.saturating_add(BRIDGE_TS_FUTURE_SKEW_MS)
+        || now_ms.saturating_sub(ts) > BRIDGE_TS_MAX_AGE_MS
+    {
+        return None;
+    }
+    login_credential_from_report(platform, v)
 }
 
 /// 平台名归一化：去首尾空白 + 转大写（Kotlin 用 DriveId 枚举名，全大写）。
@@ -324,12 +578,12 @@ pub fn is_logged_in_cookie(platform: &str, cookie: &str) -> bool {
     }
 }
 
-/// token 型平台（登录凭证在 localStorage，cookie 不可靠）：需用户点「已完成登录」后抓取。
+/// token 型平台（登录凭证在 localStorage，cookie 不可靠）：需用户点「已完成登录」后经桥接抓取。
+///
+/// 与 `login_url` 对齐：只包含有网页登录入口、且桥接脚本支持的 token 平台（123、迅雷）。
+/// 光鸭/蓝奏没有网页登录入口（走手动/账密），不在此列。
 pub fn is_token_platform(platform: &str) -> bool {
-    matches!(
-        normalize_platform(platform).as_str(),
-        "PAN123" | "GUANGYA" | "XUNLEI"
-    )
+    matches!(normalize_platform(platform).as_str(), "PAN123" | "XUNLEI")
 }
 
 /// C139 两种登录态路径（对齐 `C139Constants.isValidCookie`）：
@@ -470,10 +724,19 @@ mod tests {
         assert!(waiting.cookie.is_empty());
 
         // 抓到 Cookie → 登录成功，Cookie 去首尾空白
-        hub.complete(&sid, "  __pus=a; __puus=b  ".to_string());
+        assert!(hub.complete(&sid, "  __pus=a; __puus=b  ".to_string()));
         let done = hub.poll(&sid).unwrap();
         assert_eq!(done.status, LoginStatus::LoggedIn);
         assert_eq!(done.cookie, "__pus=a; __puus=b");
+
+        // 已结束会话的重复 complete 返回 false 且不覆盖结果
+        assert!(!hub.complete(&sid, "other=1".to_string()));
+        assert_eq!(hub.poll(&sid).unwrap().cookie, "__pus=a; __puus=b");
+        // 已取消会话不能被 complete 转成 LoggedIn
+        let c0 = hub.start("QUARK");
+        hub.cancel(&c0);
+        assert!(!hub.complete(&c0, "__pus=x; __puus=y".to_string()));
+        assert_eq!(hub.poll(&c0).unwrap().status, LoginStatus::Closed);
 
         // 已成功的结果不被迟到的 fail / cancel 覆盖
         hub.fail(&sid, "迟到的失败".to_string());
@@ -503,7 +766,7 @@ mod tests {
 
         // complete 空 Cookie 视为失败（避免把空串当凭证写进账号库）
         let empty = hub.start("PAN123");
-        hub.complete(&empty, "   ".to_string());
+        assert!(!hub.complete(&empty, "   ".to_string()));
         assert!(matches!(
             hub.poll(&empty).unwrap().status,
             LoginStatus::Failed(_)
@@ -511,7 +774,7 @@ mod tests {
 
         // 未知会话：poll 返回 None，complete/fail/cancel 均不 panic、也不凭空建会话
         assert!(hub.poll("login-unknown").is_none());
-        hub.complete("login-unknown", "x".to_string());
+        assert!(!hub.complete("login-unknown", "x".to_string()));
         hub.fail("login-unknown", "x".to_string());
         hub.cancel("login-unknown");
         assert!(hub.poll("login-unknown").is_none());
@@ -555,5 +818,89 @@ mod tests {
             serde_json::to_string(&LoginStatus::LoggedIn).unwrap(),
             "\"logged_in\""
         );
+    }
+
+    #[test]
+    fn token_platforms_and_bridge_injection_are_aligned() {
+        assert!(is_token_platform("PAN123") && is_token_platform("pan123"));
+        assert!(is_token_platform("XUNLEI"));
+        assert!(!is_token_platform("GUANGYA"), "光鸭无网页登录入口，不属于网页 token 桥接平台");
+        assert!(!is_token_platform("QUARK") && !is_token_platform("BILIBILI"));
+        for p in ["PAN123", "XUNLEI"] {
+            assert!(login_url(p).is_some(), "token 平台必须有网页登录 URL");
+            let js = login_bridge_script(p).expect("token 平台应有桥接脚本");
+            assert!(js.contains("Secure; SameSite=Strict"));
+            assert!(!js.contains("var last="), "不得再用内存 last 去重跳过重写");
+        }
+        assert!(login_bridge_script("QUARK").is_none());
+        assert!(login_bridge_script("BILIBILI").is_none());
+    }
+
+    #[test]
+    fn credential_report_platform_rules() {
+        // 123：去 JSON 引号；缺 authorToken / 短 token / "null" 时不回退 generic（#7）
+        let ok = serde_json::json!({ "authorToken": "\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig\"", "token": "other-token-should-not-be-used" });
+        assert_eq!(
+            login_credential_from_report("PAN123", &ok).as_deref(),
+            Some("authorToken=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig")
+        );
+        let unrelated = serde_json::json!({ "cookie": "a=1", "access_token": "at-1234567890123", "token": "token-1234567890123" });
+        assert_eq!(login_credential_from_report("PAN123", &unrelated), None);
+        for bad in ["null", "undefined", "abc", "has space token 123456"] {
+            let v = serde_json::json!({ "authorToken": bad });
+            assert_eq!(login_credential_from_report("PAN123", &v), None, "{bad} 不应通过 123 token 校验");
+        }
+
+        // 光鸭：缺 token 时不拿别的键回退
+        let gy = serde_json::json!({ "authorToken": "x" });
+        assert_eq!(login_credential_from_report("GUANGYA", &gy), None);
+        let gy_ok = serde_json::json!({ "access_token": "gy-tok" });
+        assert_eq!(
+            login_credential_from_report("GUANGYA", &gy_ok).as_deref(),
+            Some("gy-tok")
+        );
+
+        // 迅雷：credentials_ 对象原样保留为 JSON（#8）
+        let xl = serde_json::json!({
+            "cred": { "access_token": "xat-bridge-token-123456", "device_id": "dev1", "client_id": "Xqp0kJBXWhwaTpB6" },
+            "nonce": "n1", "ts": 1000
+        });
+        let xl_cred = login_credential_from_report("XUNLEI", &xl).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&xl_cred).unwrap();
+        assert_eq!(parsed["device_id"], "dev1");
+        assert_eq!(parsed["client_id"], "Xqp0kJBXWhwaTpB6");
+        // 迅雷 cred 里没有 access_token → None，不返回看似非空的 JSON
+        let xl_empty = serde_json::json!({ "cred": { "foo": "bar" } });
+        assert_eq!(login_credential_from_report("XUNLEI", &xl_empty), None);
+
+        // generic 兜底不把 localStorage 任意键名拼成 k=v
+        let misc = serde_json::json!({ "some_random_key": "abc" });
+        assert_eq!(login_credential_from_report("OTHER", &misc), None);
+        let xl_short = serde_json::json!({ "cred": { "access_token": "short" } });
+        assert_eq!(login_credential_from_report("XUNLEI", &xl_short), None);
+        let xl_num = serde_json::json!({ "cred": { "access_token": 12345678901234567890u64 } });
+        assert_eq!(login_credential_from_report("XUNLEI", &xl_num), None);
+    }
+
+    #[test]
+    fn bridge_value_requires_matching_fresh_nonce() {
+        let now = now_ms();
+        let v = serde_json::json!({
+            "authorToken": "jwt-abc-1234567890.abcdef", "nonce": "nonce-A", "ts": now
+        });
+        assert!(credential_from_bridge_value("PAN123", &v, "nonce-A", now).is_some());
+        // 旧 Cookie 的 nonce 与本次点击不符 → 拒绝（#1）
+        assert!(credential_from_bridge_value("PAN123", &v, "nonce-B", now).is_none());
+        // 空 nonce 一律拒绝
+        assert!(credential_from_bridge_value("PAN123", &v, "", now).is_none());
+        // 超时 60 秒的旧值拒绝
+        let stale = serde_json::json!({ "authorToken": "jwt-abc-1234567890", "nonce": "n", "ts": now - 61_000 });
+        assert!(credential_from_bridge_value("PAN123", &stale, "n", now).is_none());
+        // 未来时间戳偏差过大也拒绝
+        let future = serde_json::json!({ "authorToken": "jwt-abc-1234567890", "nonce": "n", "ts": now + 20_000 });
+        assert!(credential_from_bridge_value("PAN123", &future, "n", now).is_none());
+        // 缺 ts 拒绝
+        let no_ts = serde_json::json!({ "authorToken": "jwt-abc-1234567890", "nonce": "n" });
+        assert!(credential_from_bridge_value("PAN123", &no_ts, "n", now).is_none());
     }
 }

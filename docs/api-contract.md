@@ -62,9 +62,11 @@
 
 | command | 参数 | 返回 |
 |---|---|---|
-| `login_start` | `platform` | `sessionId`（打开对应网盘登录页 WebView 窗口） |
-| `login_poll` | `sessionId` | `{status: waiting|logged_in|failed|closed, cookie}` |
-| `login_cancel` | `sessionId` | — |
+| `login_start` | `platform` | `sessionId`（打开内嵌登录视图；绑定为当前登录会话并取消旧 Waiting 会话；仅 token 平台注入桥接脚本） |
+| `login_poll` | `platform, sessionId` | `{status: waiting\|logged_in\|failed\|closed, cookie, account_saved}`（`account_saved=true` 表示后端已写账号库，前端无需重复 `account_save`） |
+| `login_complete` | — | `()` / Err（顶栏「已完成登录」：一次性 nonce 触发桥接写 Cookie → 校验 nonce/新鲜度 → 原生删除 Cookie → 会话仍 Waiting 且未切换才 complete 并直接写入 `AccountStore` → 关闭视图） |
+| `login_cancel_view` | — | `()`（顶栏「取消登录」：关闭当前登录视图并取消全部 Waiting 会话） |
+| `login_cancel` | `sessionId` | `()`（取消指定会话；只有属于当前登录视图时才关闭视图） |
 
 ## 引擎（provision.rs）
 

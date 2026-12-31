@@ -733,10 +733,13 @@ fn animate_window_size(
     from: tauri::LogicalSize<f64>,
     to: tauri::LogicalSize<f64>,
     total_ms: u64,
+    gen: u64,
 ) {
-    LOGIN_ANIMATING.store(true, std::sync::atomic::Ordering::SeqCst);
     let frames: u32 = 30;
     for i in 0..=frames {
+        if !is_login_gen(gen) {
+            return;
+        }
         let t = i as f64 / frames as f64;
         let e = 1.0 - (1.0 - t).powi(3);
         let w = from.width + (to.width - from.width) * e;
@@ -746,7 +749,9 @@ fn animate_window_size(
             std::thread::sleep(std::time::Duration::from_millis(total_ms / frames as u64));
         }
     }
-    LOGIN_ANIMATING.store(false, std::sync::atomic::Ordering::SeqCst);
+    if is_login_gen(gen) {
+        LOGIN_ANIMATING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// 登录前窗口尺寸（放大/缩回动画用）。
@@ -758,12 +763,45 @@ static LOGIN_ENLARGED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 static RESIZE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 窗口尺寸动画进行中（期间内嵌视图不跟随 resize，保持预渲染尺寸 → 无重绘黑边）。
 static LOGIN_ANIMATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 当前内嵌登录视图对应的登录会话 id（`login_start` 设置，关闭登录视图时清空）。
+/// `login_complete` / `login_poll` / `login_cancel` 只操作属于当前视图的会话，不碰其它会话的视图。
+static CURRENT_LOGIN_SESSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// 登录视图代数：每次开始新登录或关闭登录视图递增，使旧的延迟动画/关闭线程立即失效。
+static LOGIN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 串行化 `login_start`、主动关闭、`login_cancel` 等同步操作段（持有期间绝不 `.await`）。
+static LOGIN_OP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn login_op_lock() -> std::sync::MutexGuard<'static, ()> {
+    LOGIN_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn next_login_gen() -> u64 {
+    LOGIN_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+fn is_login_gen(gen: u64) -> bool {
+    LOGIN_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen
+}
+
+fn current_login_session_id() -> Option<String> {
+    CURRENT_LOGIN_SESSION
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+fn set_current_login_session(sid: Option<String>) {
+    if let Ok(mut g) = CURRENT_LOGIN_SESSION.lock() {
+        *g = sid;
+    }
+}
 
 /// 记忆主窗口尺寸（唯一写入入口）。
 ///
 /// 只在「未登录动画、未最小化、尺寸合理」时写入：
 /// - 最小化时 Windows 会把窗口几何报告成 ~160x21 的极小值，绝不能把它当成用户偏好存下来
 ///   （这就是窗口变成一条细缝的根因）；
+/// - 最大化时记录的是最大化客户区尺寸，覆盖普通窗口尺寸会让下次启动变超大非最大化窗口，跳过；
 /// - 过小的尺寸（动画中间帧等）直接忽略，保留上一次的好值；
 /// - 写入前统一 clamp 并去抖（尺寸没变则不写盘）。
 fn remember_window_size(win: &tauri::Window, why: &str) {
@@ -772,7 +810,7 @@ fn remember_window_size(win: &tauri::Window, why: &str) {
     if logging_in {
         return;
     }
-    if win.is_minimized().unwrap_or(false) {
+    if win.is_minimized().unwrap_or(false) || win.is_maximized().unwrap_or(false) {
         return;
     }
     let Ok(size) = win.inner_size() else {
@@ -805,150 +843,158 @@ fn remember_window_size(win: &tauri::Window, why: &str) {
 }
 
 /// 顶栏滑入：创建登录顶栏（初始高度 0），逐帧展开到目标高度。
-fn slide_in_login_bar(app: &tauri::AppHandle, width: f64, bar_h: f64) {
-    let Some(win) = app.get_window("main") else { return };
-    // 已存在则不重复创建
-    if app.get_webview("login-bar").is_some() {
-        return;
-    }
-    let bar_url = tauri::WebviewUrl::App("/login-bar.html".into());
-    let bar = tauri::webview::WebviewBuilder::new("login-bar", bar_url)
-        .background_color(tauri::window::Color(11, 10, 15, 255));
-    if win
-        .add_child(bar, tauri::LogicalPosition::new(0.0, 0.0), tauri::LogicalSize::new(width, 1.0))
-        .is_err()
-    {
-        return;
-    }
-    let Some(bar_wv) = app.get_webview("login-bar") else { return };
+fn slide_in_login_bar(app: &tauri::AppHandle, width: f64, bar_h: f64, platform: &str, gen: u64) {
+    // 创建阶段在 LOGIN_OP_LOCK 内核对 gen 并 add_child，与取消/新登录原子互斥，避免建出孤儿顶栏
+    let bar_wv = {
+        let _op = login_op_lock();
+        if !is_login_gen(gen) {
+            return;
+        }
+        let Some(win) = app.get_window("main") else { return };
+        if app.get_webview("login-bar").is_some() {
+            return;
+        }
+        let bar_url = tauri::WebviewUrl::App(
+            format!("/login-bar.html?platform={}", platform.to_ascii_lowercase()).into(),
+        );
+        let bar = tauri::webview::WebviewBuilder::new("login-bar", bar_url)
+            .background_color(tauri::window::Color(11, 10, 15, 255));
+        if win
+            .add_child(
+                bar,
+                tauri::LogicalPosition::new(0.0, 0.0),
+                tauri::LogicalSize::new(width, 1.0),
+            )
+            .is_err()
+        {
+            return;
+        }
+        let Some(bar_wv) = app.get_webview("login-bar") else { return };
+        bar_wv
+    };
     let frames: u32 = 10;
     for i in 1..=frames {
+        if !is_login_gen(gen) {
+            return;
+        }
         let h = (bar_h * i as f64 / frames as f64).max(1.0);
         let _ = bar_wv.set_size(tauri::LogicalSize::new(width, h));
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
-    let _ = bar_wv.set_size(tauri::LogicalSize::new(width, bar_h));
+    if is_login_gen(gen) {
+        let _ = bar_wv.set_size(tauri::LogicalSize::new(width, bar_h));
+    }
 }
 
-/// 关闭内嵌的登录 webview；如果窗口因登录被放大，先动画缩回（内容被裁剪着收回）再移除视图。
-fn close_login_webview(app: &tauri::AppHandle) {
-    let has_view = app.get_webview("login-webview").is_some();
-    let orig = LOGIN_ORIG_SIZE.lock().ok().and_then(|mut g| g.take());
-    if has_view && orig.is_some() {
+/// 清除当前登录页上的桥接 Cookie 并停掉桥接定时器刷新（成功/取消/关闭时调用，避免凭证残留）。
+const CLEAR_BRIDGE_CRED_JS: &str = "try{if(window.__yunxClearCred)window.__yunxClearCred();}catch(e){}try{document.cookie='yunx_login_cred=; path=/; max-age=0; Secure; SameSite=Strict';}catch(e){}";
+
+/// 删除当前 URL 下所有桥接 Cookie（原生 WebView2 CookieManager 删除，比单靠页面 eval 可靠）。
+fn delete_bridge_cookies(wv: &tauri::Webview) {
+    let Ok(url) = wv.url() else { return };
+    let Ok(cookies) = wv.cookies_for_url(url) else { return };
+    for c in cookies {
+        if c.name() == yunx_core::login::LOGIN_CRED_COOKIE {
+            let _ = wv.delete_cookie(c);
+        }
+    }
+}
+
+/// 恢复主页面（去掉黑罩、恢复内容透明度）。
+fn restore_main_ui(app: &tauri::AppHandle) {
+    if let Some(main_wv) = app.get_webview("main") {
+        let _ = main_wv.eval(
+            "(function(){var v=document.getElementById('main-veil');if(v){v.style.transition='opacity .28s ease';v.style.opacity='0';setTimeout(function(){v.remove();},320);}document.body.style.transition='opacity .3s ease';document.body.style.opacity='1';})();",
+        );
+    }
+}
+
+/// 立即同步关闭当前登录子视图（调用方须持有 `LOGIN_OP_LOCK`）：供 `login_start` 替换旧视图用。
+///
+/// 保留 `LOGIN_ORIG_SIZE`（若上一段登录把窗口放大了，继续沿用真正的原尺寸，避免把 1280x720
+/// 当成原尺寸）；保留黑罩（新登录马上接着用）。
+fn close_login_views_now_locked(app: &tauri::AppHandle) {
+    set_current_login_session(None);
+    if let Some(wv) = app.get_webview("login-webview") {
+        // 只做非阻塞 eval 停定时器；原生 cookies_for_url 可能阻塞，绝不在 LOGIN_OP_LOCK 内调用
+        let _ = wv.eval(CLEAR_BRIDGE_CRED_JS);
+        let _ = wv.close();
+    }
+    if let Some(wv) = app.get_webview("login-bar") {
+        let _ = wv.close();
+    }
+}
+
+/// 在 `LOGIN_OP_LOCK` 内立即关闭当前登录视图并启动带代数守卫的窗口缩回动画。
+///
+/// 视图**当场同步 close**（绝不放到延迟线程里再按句柄 close），从根上消除旧线程二次 close
+/// 触发 Tauri `manager.on_webview_close(label)` 注销新视图表项、误关新顶栏的竞态。
+/// 缩回动画只改主窗口尺寸，每帧核对 `LOGIN_GEN`；若期间开了新登录（gen 变化）立即停止且不清状态。
+fn close_login_webview_locked(app: &tauri::AppHandle) {
+    let my_gen = next_login_gen();
+    set_current_login_session(None);
+    if let Some(wv) = app.get_webview("login-webview") {
+        let _ = wv.eval(CLEAR_BRIDGE_CRED_JS);
+        let _ = wv.close();
+    }
+    if let Some(wv) = app.get_webview("login-bar") {
+        let _ = wv.close();
+    }
+    let orig = LOGIN_ORIG_SIZE.lock().ok().and_then(|g| *g);
+    LOGIN_ENLARGED.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(orig) = orig {
+        // 子视图已关，确保主窗口黑罩在位，缩回过程中不露主界面
+        if let Some(main_wv) = app.get_webview("main") {
+            let _ = main_wv.eval(
+                "(function(){var v=document.getElementById('main-veil');if(!v){v=document.createElement('div');v.id='main-veil';document.body.appendChild(v);}v.style.cssText='position:fixed;inset:0;background:#0b0a0f;z-index:2147483646;opacity:1;pointer-events:none;';})();",
+            );
+        }
+        LOGIN_ANIMATING.store(true, std::sync::atomic::Ordering::SeqCst);
         let handle = app.clone();
         std::thread::spawn(move || {
-            // 退出黑幕：先淡入黑色遮罩（完成/取消都有电影感过渡）
-            if let Some(page) = handle.get_webview("login-webview") {
-                let _ = page.eval(
-                    "var v=document.getElementById('yunx-veil');if(!v){v=document.createElement('div');v.id='yunx-veil';document.documentElement.appendChild(v);}v.style.cssText='position:fixed;inset:0;background:#0b0a0f;z-index:2147483647;opacity:0;transition:opacity .22s ease;pointer-events:none;';requestAnimationFrame(function(){v.style.opacity='1';});",
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(240));
-            if let Some(win) = handle.get_window("main") {
-                let scale = win.scale_factor().unwrap_or(1.0);
-                if let Ok(size) = win.inner_size() {
-                    let current = size.to_logical::<f64>(scale);
-                    if (current.width - orig.unwrap().width).abs() > 20.0 {
-                        animate_window_size(win, current, orig.unwrap(), 260);
+            if is_login_gen(my_gen) {
+                if let Some(win) = handle.get_window("main") {
+                    let scale = win.scale_factor().unwrap_or(1.0);
+                    if let Ok(size) = win.inner_size() {
+                        let current = size.to_logical::<f64>(scale);
+                        if (current.width - orig.width).abs() > 20.0 {
+                            animate_window_size(win, current, orig, 260, my_gen);
+                        }
                     }
                 }
             }
-            for label in ["login-webview", "login-bar"] {
-                if let Some(wv) = handle.get_webview(label) {
-                    let _ = wv.close();
+            if is_login_gen(my_gen) {
+                if let Ok(mut g) = LOGIN_ORIG_SIZE.lock() {
+                    *g = None;
                 }
-            }
-            // 恢复应用界面：黑罩淡出 + 内容淡入
-            if let Some(main_wv) = handle.get_webview("main") {
-                let _ = main_wv.eval(
-                    "(function(){var v=document.getElementById('main-veil');if(v){v.style.transition='opacity .28s ease';v.style.opacity='0';setTimeout(function(){v.remove();},320);}document.body.style.transition='opacity .3s ease';document.body.style.opacity='1';})();",
-                );
+                LOGIN_ANIMATING.store(false, std::sync::atomic::Ordering::SeqCst);
+                restore_main_ui(&handle);
             }
         });
     } else {
-        for label in ["login-webview", "login-bar"] {
-            if let Some(wv) = app.get_webview(label) {
-                let _ = wv.close();
-            }
+        if let Ok(mut g) = LOGIN_ORIG_SIZE.lock() {
+            *g = None;
         }
+        LOGIN_ANIMATING.store(false, std::sync::atomic::Ordering::SeqCst);
+        restore_main_ui(app);
     }
-    // 置 true：阻止关闭过程中迟到的 on_page_load 事件再次放大窗口
-    LOGIN_ENLARGED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// 注入到登录 webview 的桥接脚本（仅主 frame）。
-///
-/// 为什么需要它：登录页是第三方远程页面（如 yun.123pan.cn），而 Tauri v2 默认
-/// **拒绝远程页面调用任何 IPC 命令**（ACL 里没有 remote 授权）——旧实现让页面
-/// `invoke('login_storage_report')` 回传 localStorage token，在 123 等 token 型
-/// 平台上静默失败，导致「已完成登录」永远卡在「读取中…」。
-///
-/// 现在改为：脚本在页面里读取 localStorage 的 token（123 的 authorToken 是
-/// `JSON.stringify(token)`，带引号，需要还原），编码后写进**当前源**的 Cookie；
-/// Rust 侧用 WebView 的 cookies 接口直接读取，完全不走远程 IPC。
-const LOGIN_CRED_BRIDGE_JS: &str = r#"(function(){
-  if (window.top !== window) { return; }
-  var COOKIE='yunx_login_cred';
-  var KEYS=['authorToken','access_token','accessToken','token','__access_token','API_TOKEN'];
-  var last='';
-  function norm(v){
-    if(v==null) return '';
-    var s=String(v).trim();
-    if(s.length>1 && s.charAt(0)==='"' && s.charAt(s.length-1)==='"'){
-      try{var p=JSON.parse(s); if(typeof p==='string') return p.trim();}catch(e){}
+/// 只有 `expected_sid` 仍是当前登录会话时才关闭视图（检查+清空+关闭在同一把 `LOGIN_OP_LOCK` 内原子完成）。
+fn close_login_webview_if_current(app: &tauri::AppHandle, expected_sid: &str) -> bool {
+    let _op = login_op_lock();
+    if current_login_session_id().as_deref() != Some(expected_sid) {
+        return false;
     }
-    if(s.charAt(0)==='{'){
-      try{var o=JSON.parse(s); if(o && typeof o==='object'){
-        var cand=o.token||o.access_token||o.accessToken||o.authorToken||o.value;
-        if(typeof cand==='string' && cand) return cand.trim();
-      }}catch(e){}
-    }
-    return s;
-  }
-  function read(){
-    var d={cookie:''};
-    try{
-      d.cookie=(document.cookie||'').split(';').map(function(x){return x.trim();}).filter(function(x){return x && x.indexOf(COOKIE+'=')!==0;}).join('; ');
-      if(d.cookie.length>1500) d.cookie=d.cookie.slice(0,1500);
-    }catch(e){}
-    for(var i=0;i<KEYS.length;i++){
-      try{var raw=localStorage.getItem(KEYS[i]); if(raw){var v=norm(raw); if(v) d[KEYS[i]]=v;}}catch(e){}
-    }
-    return d;
-  }
-  function publish(){
-    try{
-      var d=read();
-      var has=false;
-      for(var i=0;i<KEYS.length;i++){ if(d[KEYS[i]]){has=true;break;} }
-      if(!has) return false;
-      var payload=encodeURIComponent(JSON.stringify(d));
-      if(payload===last) return true;
-      last=payload;
-      document.cookie=COOKIE+'='+payload+'; path=/; max-age=600; SameSite=Lax';
-      return true;
-    }catch(e){ return false; }
-  }
-  window.__yunxPublishCred=publish;
-  // 新文档先作废上一次的桥接凭证，避免读到旧 token；随后立刻按当前 localStorage 重发
-  try{document.cookie=COOKIE+'=; path=/; max-age=0; SameSite=Lax';}catch(e){}
-  publish();
-  setInterval(publish, 300);
-  window.addEventListener('storage', function(){ setTimeout(publish, 50); });
-})();"#;
+    close_login_webview_locked(app);
+    true
+}
 
-/// 登录桥接 Cookie 名（与 `LOGIN_CRED_BRIDGE_JS` 保持一致）。
-const LOGIN_CRED_COOKIE: &str = "yunx_login_cred";
-
-/// 登录凭证在 localStorage 里的候选键（与旧 `login_storage_report` 一致）。
-const LOGIN_CRED_KEYS: [&str; 6] = [
-    "authorToken",
-    "access_token",
-    "accessToken",
-    "token",
-    "__access_token",
-    "API_TOKEN",
-];
+/// 为什么需要桥接脚本：登录页是第三方远程页面（如 yun.123pan.cn），而 Tauri v2 默认
+/// **拒绝远程页面调用任何 IPC 命令**（ACL 里没有 remote 授权），页面不能 `invoke` 回传 token。
+/// 因此桥接脚本（`yunx_core::login::login_bridge_script`）读取 localStorage token 写进当前源
+/// 带 `Secure; SameSite=Strict` 的桥接 Cookie，Rust 侧用 WebView 的 cookies 接口直接读取；
+/// 只有用户点击「已完成登录」后带本次 nonce 写入的 Cookie 才会被采纳。
 
 fn hex_digit(b: u8) -> Option<u8> {
     match b {
@@ -981,101 +1027,52 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// 把页面上报的 {cookie, token...} 组装成账号凭据串（存到 Account.cookie）。
+/// 生成本次「已完成登录」点击专用的随机 nonce（仅十六进制字符，可安全嵌入 JS 字符串）。
+fn new_bridge_nonce() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{:016x}{:08x}{:x}", nanos, std::process::id(), seq)
+}
+
+/// 从登录 webview **当前 URL** 的桥接 Cookie 里读出凭据，并校验属于本次点击（nonce + 新鲜度）。
 ///
-/// 各平台对 `cookie` 参数的约定不同：
-/// - 123：`authorToken=<JWT>`（`pan_123::token_of` 会从中取令牌）；
-/// - 光鸭/蓝奏（token 型）：裸 access token；
-/// - 其它（如迅雷）：`k=v; ...` 再加 Cookie 串。
-fn login_credential_from_report(platform: &str, v: &serde_json::Value) -> Option<String> {
-    let up = platform.trim().to_ascii_uppercase();
-    let get = |key: &str| -> String {
-        v.get(key)
-            .and_then(|x| x.as_str())
-            .map(|s| s.trim().trim_matches('"').to_string())
-            .unwrap_or_default()
-    };
-    let cookie = get("cookie");
-    let mut keys: Vec<(String, String)> = Vec::new();
-    for key in LOGIN_CRED_KEYS {
-        let val = get(key);
-        if !val.is_empty() {
-            keys.push((key.to_string(), val));
+/// 不再回退读初始 `login_url` 上的旧 Cookie：跨源跳转或历史残留 Cookie 没有本次 nonce，一律不认。
+fn read_login_bridge_credential(
+    platform: &str,
+    wv: &tauri::Webview,
+    expected_nonce: &str,
+) -> Option<String> {
+    let url = wv.url().ok()?;
+    let cookies = wv.cookies_for_url(url).ok()?;
+    let mut matched_cookies = Vec::new();
+    let mut found = None;
+    for c in cookies {
+        if c.name() != yunx_core::login::LOGIN_CRED_COOKIE {
+            continue;
         }
-    }
-    if keys.is_empty() && cookie.is_empty() {
-        return None;
-    }
-    let first_of = |names: &[&str]| -> Option<String> {
-        for name in names {
-            if let Some((_, val)) = keys.iter().find(|(k, _)| k == name) {
-                if !val.is_empty() {
-                    return Some(val.clone());
+        if found.is_none() {
+            if let Some(decoded) = percent_decode(c.value()) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&decoded) {
+                    found = yunx_core::login::credential_from_bridge_value(
+                        platform,
+                        &v,
+                        expected_nonce,
+                        yunx_core::login::now_ms(),
+                    );
                 }
             }
         }
-        None
-    };
-    match up.as_str() {
-        // 123：authorToken 就是 Bearer JWT；token_of 会剥掉 `authorToken=` 前缀
-        "PAN123" => {
-            if let Some(t) = first_of(&["authorToken", "token"]) {
-                return Some(format!("authorToken={t}"));
-            }
-        }
-        // 光鸭 / 蓝奏：模块把 cookie 参数当作裸 access token
-        "GUANGYA" | "ILANZOU" => {
-            if let Some(t) = first_of(&["access_token", "accessToken", "token"]) {
-                return Some(t);
-            }
-        }
-        _ => {}
+        matched_cookies.push(c);
     }
-    let mut parts: Vec<String> = keys.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    if !cookie.is_empty() {
-        parts.push(cookie);
+    // 原生删除读到的桥接 Cookie（不管是否匹配本次 nonce，顺手清掉残留桥接 Cookie）
+    for c in matched_cookies {
+        let _ = wv.delete_cookie(c);
     }
-    let cred = parts.join("; ");
-    if cred.trim().is_empty() {
-        None
-    } else {
-        Some(cred)
-    }
-}
-
-/// 从登录 webview 的桥接 Cookie 里读出凭据（当前 URL 与登录初始 URL 都查一遍）。
-fn read_login_bridge_credential(platform: &str, wv: &tauri::Webview) -> Option<String> {
-    let mut urls: Vec<tauri::Url> = Vec::new();
-    if let Ok(url) = wv.url() {
-        urls.push(url);
-    }
-    if let Some(url) = yunx_core::login::login_url(&platform.trim().to_ascii_uppercase())
-        .and_then(|u| u.parse::<tauri::Url>().ok())
-    {
-        if !urls.iter().any(|u| *u == url) {
-            urls.push(url);
-        }
-    }
-    for url in urls {
-        let Ok(cookies) = wv.cookies_for_url(url) else {
-            continue;
-        };
-        for c in cookies {
-            if c.name() != LOGIN_CRED_COOKIE {
-                continue;
-            }
-            let Some(decoded) = percent_decode(c.value()) else {
-                continue;
-            };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&decoded) else {
-                continue;
-            };
-            if let Some(cred) = login_credential_from_report(platform, &v) {
-                return Some(cred);
-            }
-        }
-    }
-    None
+    found
 }
 
 /// 网页登录：在**主窗口内**内嵌一个浏览器视图加载登录页（不是弹窗），
@@ -1086,24 +1083,34 @@ async fn login_start(
     hub: tauri::State<'_, Arc<yunx_core::login::LoginHub>>,
     platform: String,
 ) -> Result<String, String> {
+    let _op = login_op_lock();
     let up = platform.to_uppercase();
     let url = yunx_core::login::login_url(&up).ok_or("该平台不支持网页登录")?;
-    close_login_webview(&app);
-    let session_id = hub.start(&platform);
+    let parsed = url.parse::<tauri::Url>().map_err(|e| e.to_string())?;
     let window = app.get_window("main").ok_or("主窗口不存在")?;
-    // 记录原尺寸（登录结束缩回用）；先按当前尺寸内嵌显示网页，页面加载完成后再放大到 16:9
     let scale = window.scale_factor().unwrap_or(1.0);
     let size = window.inner_size().map_err(|e| e.to_string())?;
     let current = size.to_logical::<f64>(scale);
+
+    // 本函数体无 `.await` 且持有 LOGIN_OP_LOCK：并发双击产生的两个 login_start 被串行执行。
+    let my_gen = next_login_gen();
+    hub.cancel_all_waiting();
+    close_login_views_now_locked(&app);
+
+    // 记录原尺寸（登录结束缩回用）；先按当前尺寸内嵌显示网页，页面加载完成后再放大
+    let prev_orig_size = LOGIN_ORIG_SIZE.lock().ok().and_then(|g| *g);
     if let Ok(mut g) = LOGIN_ORIG_SIZE.lock() {
         if g.is_none() {
             *g = Some(current);
         }
     }
     LOGIN_ENLARGED.store(false, std::sync::atomic::Ordering::SeqCst);
-    let logical = current;
-    let width = logical.width;
-    let height = logical.height;
+    LOGIN_ANIMATING.store(false, std::sync::atomic::Ordering::SeqCst);
+    let session_id = hub.start(&platform);
+    set_current_login_session(Some(session_id.clone()));
+
+    let width = current.width;
+    let height = current.height;
     const BAR_H: f64 = 44.0;
 
     // ① 主界面淡出（可见的渐隐动画：内容 opacity 1→0，露出深色窗口底）
@@ -1120,28 +1127,37 @@ async fn login_start(
         );
     }
 
-    // 登录页（顶栏在窗口展开完成后再滑出）
-    let _ = (width, BAR_H);
-
-    // 下方登录网页
-    let parsed = url.parse::<tauri::Url>().map_err(|e| e.to_string())?;
     const LOGIN_W: f64 = 1280.0;
     const LOGIN_H: f64 = 720.0;
     let veil_script = r#"(function(){ if (window.top !== window) { return; } function addVeil(){if(document.getElementById('yunx-veil'))return;var v=document.createElement('div');v.id='yunx-veil';v.style.cssText='position:fixed;inset:0;background:#0b0a0f;z-index:2147483647;opacity:1;pointer-events:none;';if(document.documentElement){document.documentElement.appendChild(v);}else{document.addEventListener('DOMContentLoaded',function(){if(!document.getElementById('yunx-veil')){document.documentElement.appendChild(v);}},{once:true});}}addVeil();})();"#;
-    let page = tauri::webview::WebviewBuilder::new(
+    let mut builder = tauri::webview::WebviewBuilder::new(
         "login-webview",
         tauri::WebviewUrl::External(parsed),
     )
     .background_color(tauri::window::Color(11, 10, 15, 255))
-    .initialization_script(veil_script)
-    // 令牌桥接：把页面 localStorage 里的登录 token 写成同源 Cookie，供 Rust 直接读取
-    .initialization_script(LOGIN_CRED_BRIDGE_JS)
-    .on_page_load(|webview, payload| {
+    .initialization_script(veil_script);
+    // 令牌桥接只对 token 型平台注入（123/迅雷）；Cookie 型平台不注入，避免污染账号 Cookie
+    if let Some(bridge_js) = yunx_core::login::login_bridge_script(&up) {
+        builder = builder.initialization_script(&bridge_js);
+    }
+    let up_for_load = up.clone();
+    let page = builder.on_page_load(move |webview, payload| {
         // 每次页面加载完成：首次做展开动画（黑场中进行），之后页面跳转只需淡出黑罩
         if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
-            let first = !LOGIN_ENLARGED.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let first = {
+                let _op = login_op_lock();
+                if !is_login_gen(my_gen) {
+                    return;
+                }
+                !LOGIN_ENLARGED.swap(true, std::sync::atomic::Ordering::SeqCst)
+            };
+            let page_self = webview.clone();
             let handle = webview.app_handle().clone();
+            let up_for_bar = up_for_load.clone();
             std::thread::spawn(move || {
+                if !is_login_gen(my_gen) {
+                    return;
+                }
                 if first {
                     if LOGIN_ORIG_SIZE.lock().ok().and_then(|g| *g).is_some() {
                         let Some(win) = handle.get_window("main") else { return };
@@ -1149,52 +1165,56 @@ async fn login_start(
                         let Ok(size) = win.inner_size() else { return };
                         let current = size.to_logical::<f64>(scale);
                         let needs_grow = current.width < LOGIN_W - 40.0 || current.height < LOGIN_H - 40.0;
+                        let bar_w = if needs_grow { LOGIN_W } else { current.width };
                         if needs_grow {
-                        // ① 页面已在屏幕外加载完成（加载阶段用户看到的是黑场）。
-                        //    在屏幕外把尺寸设为最终值，并确保黑罩在位且不透明。
-                        if let Some(page) = handle.get_webview("login-webview") {
-                            let _ = page.set_size(tauri::LogicalSize::new(LOGIN_W, LOGIN_H - 44.0));
-                            let _ = page.eval(
-                                "(function(){var v=document.getElementById('yunx-veil');if(!v){v=document.createElement('div');v.id='yunx-veil';document.documentElement.appendChild(v);}v.style.cssText='position:fixed;inset:0;background:#0b0a0f;z-index:2147483647;opacity:1;pointer-events:none;';})();",
+                            // ① 页面已在屏幕外加载完成（加载阶段用户看到的是黑场）。
+                            {
+                                let page = &page_self;
+                                let _ = page.set_size(tauri::LogicalSize::new(LOGIN_W, LOGIN_H - 44.0));
+                                let _ = page.eval(
+                                    "(function(){var v=document.getElementById('yunx-veil');if(!v){v=document.createElement('div');v.id='yunx-veil';document.documentElement.appendChild(v);}v.style.cssText='position:fixed;inset:0;background:#0b0a0f;z-index:2147483647;opacity:1;pointer-events:none;';})();",
+                                );
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(40));
+                            if !is_login_gen(my_gen) {
+                                return;
+                            }
+                            // ② 窗口在黑场中展开（ease-out，约 340ms）
+                            LOGIN_ANIMATING.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = win.set_background_color(Some(tauri::window::Color(11, 10, 15, 255)));
+                            animate_window_size(
+                                win.clone(),
+                                current,
+                                tauri::LogicalSize::new(LOGIN_W, LOGIN_H),
+                                340,
+                                my_gen,
                             );
+                            if !is_login_gen(my_gen) {
+                                return;
+                            }
+                            let _ = win.set_background_color(None);
+                            // ③ 登录页移回就位（操作本代捕获的 webview 实例，不按 label 查新实例）
+                            if is_login_gen(my_gen) {
+                                let _ = page_self.set_position(tauri::LogicalPosition::new(0.0, 44.0));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(180));
+                            if !is_login_gen(my_gen) {
+                                return;
+                            }
+                        } else {
+                            let _ = page_self.set_position(tauri::LogicalPosition::new(0.0, 44.0));
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            if !is_login_gen(my_gen) {
+                                return;
+                            }
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(40));
-                        // ② 窗口在黑场中展开（ease-out，约 340ms）
-                        let _ = win.set_background_color(Some(tauri::window::Color(11, 10, 15, 255)));
-                        animate_window_size(
-                            win.clone(),
-                            current,
-                            tauri::LogicalSize::new(LOGIN_W, LOGIN_H),
-                            340,
+                        // ④ 页面黑罩淡出 + 顶栏滑入（任何窗口尺寸下都创建顶栏；内部持锁复核 gen）
+                        let _ = page_self.eval(
+                            "var v=document.getElementById('yunx-veil');if(v){v.style.transition='opacity .5s ease';v.style.opacity='0';setTimeout(function(){v.remove();},560);}",
                         );
-                        let _ = win.set_background_color(None);
-                        // ③ 登录页移回就位（尺寸已在屏幕外设好，这里只移动位置 → 无 resize 重绘）
-                        if let Some(page) = handle.get_webview("login-webview") {
-                            let _ = page.set_position(tauri::LogicalPosition::new(0.0, 44.0));
-                        }
-                        // 给 WebView2 合成器留出换位后的首帧时间，再淡出黑罩，避免旧帧闪现
-                        std::thread::sleep(std::time::Duration::from_millis(180));
-                        // ④ 黑场淡出 + 顶栏从上方滑出（高度 0 → 44 逐帧展开）
-                        if let Some(page_wv) = handle.get_webview("login-webview") {
-                            let _ = page_wv.eval(
-                                "var v=document.getElementById('yunx-veil');if(v){v.style.transition='opacity .5s ease';v.style.opacity='0';setTimeout(function(){v.remove();},560);}",
-                            );
-                        }
-                        slide_in_login_bar(&handle, LOGIN_W, 44.0);
-                    } else {
-                        // 不需要放大：页面从屏幕外移回并就位，再淡出黑罩
-                        if let Some(page) = handle.get_webview("login-webview") {
-                            let _ = page.set_position(tauri::LogicalPosition::new(0.0, 44.0));
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(150));
-                        if let Some(page_wv) = handle.get_webview("login-webview") {
-                            let _ = page_wv.eval(
-                                "var v=document.getElementById('yunx-veil');if(v){v.style.transition='opacity .45s ease';v.style.opacity='0';setTimeout(function(){v.remove();},500);}",
-                            );
-                        }
+                        slide_in_login_bar(&handle, bar_w, 44.0, &up_for_bar, my_gen);
                     }
-                    }
-                } else {
+                } else if is_login_gen(my_gen) {
                     // 后续页面跳转（如登录重定向）：淡出黑罩，避免黑屏
                     if let Some(page_wv) = handle.get_webview("login-webview") {
                         let _ = page_wv.eval(
@@ -1205,16 +1225,49 @@ async fn login_start(
             });
         }
     });
-    // 登录页加载期间放在屏幕外：用户看到的是主界面黑罩（黑场），
-    // 页面首次渲染的白底完全不可见；展开完成后再移入。
-    window
-        .add_child(
-            page,
-            tauri::LogicalPosition::new(-20000.0, BAR_H),
-            tauri::LogicalSize::new(width, height - BAR_H),
-        )
-        .map_err(|e| e.to_string())?;
+    // 登录页加载期间放在屏幕外：用户看到的是主界面黑罩（黑场）
+    if let Err(e) = window.add_child(
+        page,
+        tauri::LogicalPosition::new(-20000.0, BAR_H),
+        tauri::LogicalSize::new(width, (height - BAR_H).max(1.0)),
+    ) {
+        // 失败完整回滚：取消本次会话、清当前会话绑定、恢复原尺寸记忆、去掉黑罩恢复主界面、清理子视图
+        hub.cancel(&session_id);
+        set_current_login_session(None);
+        if let Ok(mut g) = LOGIN_ORIG_SIZE.lock() {
+            *g = None;
+        }
+        if let Some(po) = prev_orig_size {
+            if let Ok(sz) = window.inner_size() {
+                let cur = sz.to_logical::<f64>(scale);
+                if (cur.width - po.width).abs() > 20.0 || (cur.height - po.height).abs() > 20.0 {
+                    let _ = window.set_size(tauri::LogicalSize::new(po.width, po.height));
+                }
+            }
+        }
+        LOGIN_ENLARGED.store(true, std::sync::atomic::Ordering::SeqCst);
+        LOGIN_ANIMATING.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(wv) = app.get_webview("login-webview") {
+            let _ = wv.close();
+        }
+        if let Some(wv) = app.get_webview("login-bar") {
+            let _ = wv.close();
+        }
+        restore_main_ui(&app);
+        return Err(e.to_string());
+    }
     Ok(session_id)
+}
+
+fn login_poll_json(s: &yunx_core::login::LoginSession) -> serde_json::Value {
+    // token 平台（123/迅雷）的 LoggedIn 只能来自 login_complete，后者已直接把账号写入 AccountStore
+    let account_saved = s.status == yunx_core::login::LoginStatus::LoggedIn
+        && yunx_core::login::is_token_platform(&s.platform);
+    serde_json::json!({
+        "status": s.status.as_str(),
+        "cookie": s.cookie,
+        "account_saved": account_saved,
+    })
 }
 
 #[tauri::command]
@@ -1224,20 +1277,30 @@ async fn login_poll(
     platform: String,
     session_id: String,
 ) -> Result<serde_json::Value, String> {
-    // 1) hub 终态优先
+    // 1) hub 终态优先：login_complete 成功后已清当前会话绑定，也必须把 logged_in 结果交还前端
     if let Some(s) = hub.poll(&session_id) {
         if !s.status.is_waiting() {
-            close_login_webview(&app);
-            return Ok(serde_json::json!({ "status": s.status.as_str(), "cookie": s.cookie }));
+            close_login_webview_if_current(&app, &session_id);
+            return Ok(login_poll_json(&s));
         }
+    }
+    // 会话仍在等待但已不属于当前视图：只收尾该旧会话，不读取也不关闭当前视图的资源
+    if current_login_session_id().as_deref() != Some(session_id.as_str()) {
+        hub.cancel(&session_id);
+        return Ok(hub
+            .poll(&session_id)
+            .map(|s| login_poll_json(&s))
+            .unwrap_or_else(|| serde_json::json!({ "status": "closed", "cookie": "", "account_saved": false })));
     }
     // 2) 内嵌 webview 存在：cookie 型平台按「该平台域」的 Cookie 自动判定；
-    //    token 型平台（123/光鸭/迅雷）凭证在 localStorage，等用户点「已完成登录」；
-    //    视频平台（抖音/小红书/B站）按任意非空 Cookie 判定。
+    //    token 型平台（123/迅雷）凭证在 localStorage，等用户点「已完成登录」；
+    //    视频平台（抖音/小红书/B站）按严格会话 Cookie 判定。平台名以 hub 会话快照为准。
     if let Some(wv) = app.get_webview("login-webview") {
-        let up = platform.to_uppercase();
+        let up = hub
+            .poll(&session_id)
+            .map(|s| s.platform)
+            .unwrap_or_else(|| platform.to_uppercase());
         if yunx_core::login::is_video_platform(&up) {
-            // 视频平台：抓该平台登录域的全部 cookie
             let login_url = yunx_core::login::login_url(&up)
                 .and_then(|u| u.parse::<tauri::Url>().ok());
             let cookies = match login_url {
@@ -1246,18 +1309,22 @@ async fn login_poll(
             };
             let cookie_str = cookies
                 .iter()
+                .filter(|c| c.name() != yunx_core::login::LOGIN_CRED_COOKIE)
                 .map(|c| format!("{}={}", c.name(), c.value()))
                 .collect::<Vec<_>>()
                 .join("; ");
-            if yunx_core::login::is_video_logged_in(&up, &cookie_str) {
-                hub.complete(&session_id, cookie_str.clone());
-                close_login_webview(&app);
-                return Ok(serde_json::json!({ "status": "logged_in", "cookie": cookie_str }));
+            if yunx_core::login::is_video_logged_in(&up, &cookie_str)
+                && hub.complete(&session_id, cookie_str)
+            {
+                close_login_webview_if_current(&app, &session_id);
             }
-            return Ok(serde_json::json!({ "status": "waiting", "cookie": "" }));
+            let latest = hub.poll(&session_id);
+            return Ok(latest
+                .map(|s| login_poll_json(&s))
+                .unwrap_or_else(|| serde_json::json!({ "status": "waiting", "cookie": "", "account_saved": false })));
         }
         if !yunx_core::login::is_token_platform(&up) {
-            // 只取登录域自身的 cookie（避免其它已登录网盘的 cookie 造成误判）
+            // 只取登录域自身的 cookie（避免其它已登录网盘的 cookie 造成误判），并排除桥接 Cookie
             let login_url = yunx_core::login::login_url(&up)
                 .and_then(|u| u.parse::<tauri::Url>().ok());
             let cookies = match login_url {
@@ -1266,66 +1333,82 @@ async fn login_poll(
             };
             let cookie_str = cookies
                 .iter()
+                .filter(|c| c.name() != yunx_core::login::LOGIN_CRED_COOKIE)
                 .map(|c| format!("{}={}", c.name(), c.value()))
                 .collect::<Vec<_>>()
                 .join("; ");
-            if yunx_core::login::is_logged_in_cookie(&up, &cookie_str) {
-                hub.complete(&session_id, cookie_str.clone());
-                close_login_webview(&app);
-                return Ok(serde_json::json!({ "status": "logged_in", "cookie": cookie_str }));
+            if yunx_core::login::is_logged_in_cookie(&up, &cookie_str)
+                && hub.complete(&session_id, cookie_str)
+            {
+                close_login_webview_if_current(&app, &session_id);
             }
+            let latest = hub.poll(&session_id);
+            return Ok(latest
+                .map(|s| login_poll_json(&s))
+                .unwrap_or_else(|| serde_json::json!({ "status": "waiting", "cookie": "", "account_saved": false })));
         }
-        return Ok(serde_json::json!({ "status": "waiting", "cookie": "" }));
+        return Ok(serde_json::json!({ "status": "waiting", "cookie": "", "account_saved": false }));
     }
-    // 3) webview 已不在 = 已关闭
+    // 3) webview 已不在 = 已关闭；hub.cancel 后回读 hub 真实状态（避免并发 complete 成功被误报 closed）
     hub.cancel(&session_id);
-    Ok(serde_json::json!({ "status": "closed", "cookie": "" }))
+    close_login_webview_if_current(&app, &session_id);
+    Ok(hub
+        .poll(&session_id)
+        .map(|s| login_poll_json(&s))
+        .unwrap_or_else(|| serde_json::json!({ "status": "closed", "cookie": "", "account_saved": false })))
 }
 
-/// 顶栏「取消登录」：关闭内嵌视图并取消所有等待中的登录会话。
-/// 顶栏「已完成登录」：从登录视图读取桥接 Cookie 里的 localStorage 凭证并保存。
+/// 顶栏「已完成登录」：只对当前登录视图绑定的会话生效。
 ///
-/// 注意：不能依赖远程登录页 `invoke('login_storage_report')` —— Tauri v2 默认拒绝
-/// 远程页面的 IPC（见 Tauri 源码 webview/mod.rs 的 ACL 检查），那样按钮会永远停在
-/// 「读取中…」。这里由 Rust 主动读 Cookie，成功/失败都立即返回，按钮能正确反馈。
+/// 流程：生成一次性 nonce → eval 让桥接脚本用该 nonce 立即写 Cookie（Secure/SameSite=Strict，
+/// 只含本平台必要 token）→ 读当前 URL 的桥接 Cookie（原生删除同名 Cookie）→ eval 停页面内刷新 →
+/// 在同一 `LOGIN_OP_LOCK` 临界区内核对会话未切换、仍在 Waiting → `hub.complete` → 直接落库
+/// `AccountStore`（用户切离账号页也不会丢登录结果）→ 关闭视图并缩回窗口。
+/// 失败/超时都会返回 Err，按钮恢复可重试，绝不会把旧 Cookie 当新凭证保存。
 #[tauri::command]
 async fn login_complete(
     app: tauri::AppHandle,
     hub: tauri::State<'_, Arc<yunx_core::login::LoginHub>>,
 ) -> Result<(), String> {
-    let sid = hub
-        .waiting_session_id()
-        .ok_or("没有进行中的登录会话")?;
-    let platform = hub
-        .poll(&sid)
-        .map(|s| s.platform)
-        .unwrap_or_default();
+    let sid = current_login_session_id().ok_or("没有进行中的登录会话")?;
+    let session = hub.poll(&sid).ok_or("登录会话不存在")?;
+    if !session.status.is_waiting() {
+        return Err("当前登录会话已结束或已取消".into());
+    }
+    let platform = session.platform;
     let page = app
         .get_webview("login-webview")
         .ok_or("登录视图不存在")?;
+    let nonce = new_bridge_nonce();
 
-    // ① 让桥接脚本立刻把当前 localStorage 里的 token 写进 Cookie（不等 300ms 定时器）。
+    // ① 让桥接脚本立刻把当前 localStorage 里的 token 带本次 nonce 写进 Cookie。
     //    放到阻塞线程池 + 超时：页面正在跳转时 eval 偶尔会卡住，绝不能因此让「读取中…」永久转圈。
     let page_for_eval = page.clone();
+    let js = format!(
+        "try{{window.__yunxPublishCred&&window.__yunxPublishCred('{}')}}catch(e){{}}",
+        nonce
+    );
     let eval_task = tokio::task::spawn_blocking(move || {
-        let _ = page_for_eval.eval("try{window.__yunxPublishCred&&window.__yunxPublishCred()}catch(e){}");
+        let _ = page_for_eval.eval(&js);
     });
     let _ = tokio::time::timeout(std::time::Duration::from_millis(900), eval_task).await;
 
-    // ② 在阻塞线程池里读桥接 Cookie（WebView2 的 cookie 查询可能阻塞），最多等 ~2s；
-    //    外层再加超时，保证命令一定会返回（成功或失败），按钮能正确反馈。
+    // ② 在阻塞线程池里读桥接 Cookie（内部已原生 delete_cookie 删除同名 Cookie），最多等 ~2s
     let page_for_read = page.clone();
     let platform_for_read = platform.clone();
+    let nonce_for_read = nonce.clone();
     let read_task = tokio::task::spawn_blocking(move || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
         loop {
-            if let Some(cred) = read_login_bridge_credential(&platform_for_read, &page_for_read) {
+            if let Some(cred) =
+                read_login_bridge_credential(&platform_for_read, &page_for_read, &nonce_for_read)
+            {
                 return Some(cred);
             }
             if std::time::Instant::now() >= deadline {
                 return None;
             }
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     });
     let credential = match tokio::time::timeout(std::time::Duration::from_millis(3500), read_task).await {
@@ -1333,42 +1416,56 @@ async fn login_complete(
         _ => None,
     };
 
+    // 停止页面内定时器刷新（activeNonce 清零）并兜底清一次 Cookie
+    let page_for_clear = page.clone();
+    let clear_task = tokio::task::spawn_blocking(move || {
+        let _ = page_for_clear.eval(CLEAR_BRIDGE_CRED_JS);
+        delete_bridge_cookies(&page_for_clear);
+    });
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), clear_task).await;
+
     let Some(credential) = credential else {
         return Err("没有读取到登录凭证：请确认网页里已登录成功，稍等 1 秒后再点「已完成登录」".into());
     };
-    hub.complete(&sid, credential);
-    close_login_webview(&app);
+
+    // 以下无任何 `.await`：持锁保证「校验会话 → complete → 写账号库 → 关视图」原子完成
+    let _op = login_op_lock();
+    if current_login_session_id().as_deref() != Some(sid.as_str()) {
+        return Err("登录会话已取消或已切换，请重试".into());
+    }
+    if !hub.complete(&sid, credential.clone()) {
+        return Err("登录会话已结束或已取消".into());
+    }
+    let accounts = app.state::<Arc<yunx_core::accounts::AccountStore>>();
+    accounts.set(yunx_core::accounts::Account {
+        id: String::new(),
+        platform: platform.clone(),
+        nickname: account_nickname_for_platform(&platform),
+        cookie: credential,
+        access_token: String::new(),
+        updated_at: 0,
+    });
+    close_login_webview_locked(&app);
     Ok(())
 }
 
-/// 登录视图回传的凭证（localStorage token + document.cookie）。
-#[tauri::command]
-async fn login_storage_report(
-    app: tauri::AppHandle,
-    hub: tauri::State<'_, Arc<yunx_core::login::LoginHub>>,
-    session_id: String,
-    data: String,
-) -> Result<(), String> {
-    let v: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
-    let platform = hub
-        .poll(&session_id)
-        .map(|s| s.platform)
-        .unwrap_or_default();
-    // 与桥接 Cookie 路径共用同一套组装/去引号逻辑（123 的 authorToken 是 JSON 字符串）
-    let Some(credential) = login_credential_from_report(&platform, &v) else {
-        return Err("没有取到凭证：请确认已在网页中完成登录".into());
-    };
-    hub.complete(&session_id, credential);
-    close_login_webview(&app);
-    Ok(())
+/// 与前端 `loginLabel(platform) + '账号'` 保持一致的默认昵称，确保同平台同昵称原地更新而非重复新增。
+fn account_nickname_for_platform(platform: &str) -> String {
+    match platform.trim().to_ascii_uppercase().as_str() {
+        "PAN123" => "123账号".to_string(),
+        "XUNLEI" => "迅雷账号".to_string(),
+        other => format!("{other}账号"),
+    }
 }
 
+/// 顶栏「取消登录」：关闭内嵌视图并取消所有等待中的登录会话。
 #[tauri::command]
 async fn login_cancel_view(
     app: tauri::AppHandle,
     hub: tauri::State<'_, Arc<yunx_core::login::LoginHub>>,
 ) -> Result<(), String> {
-    close_login_webview(&app);
+    let _op = login_op_lock();
+    close_login_webview_locked(&app);
     hub.cancel_all_waiting();
     Ok(())
 }
@@ -1379,8 +1476,12 @@ async fn login_cancel(
     hub: tauri::State<'_, Arc<yunx_core::login::LoginHub>>,
     session_id: String,
 ) -> Result<(), String> {
-    close_login_webview(&app);
+    let _op = login_op_lock();
+    let is_current = current_login_session_id().as_deref() == Some(session_id.as_str());
     hub.cancel(&session_id);
+    if is_current {
+        close_login_webview_locked(&app);
+    }
     Ok(())
 }
 
@@ -2064,7 +2165,6 @@ fn main() {
             login_cancel,
             login_cancel_view,
             login_complete,
-            login_storage_report,
             engine_status,
             engine_prepare,
             engine_start,

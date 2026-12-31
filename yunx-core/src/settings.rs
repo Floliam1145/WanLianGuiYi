@@ -133,8 +133,15 @@ impl Settings {
         sanitize_window_size(self.window_width, self.window_height)
     }
 
-    /// 按键设置值（字符串），返回更新后的设置。
+    /// 按键设置值（字符串），落盘并返回更新后的设置。
     pub fn set_key(&mut self, key: &str, value: &str) -> Settings {
+        self.set_key_value(key, value);
+        let _ = self.save();
+        self.clone()
+    }
+
+    /// 仅更新内存字段（不读写磁盘）：保证返回值与 `save()` 落盘的清洗结果一致。
+    pub fn set_key_value(&mut self, key: &str, value: &str) {
         match key {
             "theme_color" => self.theme_color = value.to_string(),
             "theme" => self.theme = value.to_string(),
@@ -149,12 +156,12 @@ impl Settings {
             "github_token" => self.github_token = value.to_string(),
             "window_width" => {
                 if let Ok(v) = value.parse::<f64>() {
-                    self.window_width = v.clamp(WINDOW_MIN_WIDTH, WINDOW_MAX_SIDE);
+                    self.window_width = sanitize_window_size(v, self.window_height).0;
                 }
             }
             "window_height" => {
                 if let Ok(v) = value.parse::<f64>() {
-                    self.window_height = v.clamp(WINDOW_MIN_HEIGHT, WINDOW_MAX_SIDE);
+                    self.window_height = sanitize_window_size(self.window_width, v).1;
                 }
             }
             "quark_no_save_download" => self.quark_no_save_download = value == "true" || value == "1",
@@ -182,8 +189,6 @@ impl Settings {
             }
             _ => {}
         }
-        let _ = self.save();
-        self.clone()
     }
 }
 
@@ -249,6 +254,26 @@ mod compat_tests {
         s.window_width = 144.8;
         s.window_height = 19.2;
         assert_eq!(s.window_size(), (400.0, 300.0));
+    }
+
+    /// set_key 对 NaN / inf 也必须清洗后写回 self，保证返回值（序列化给前端）与落盘一致，
+    /// 不会出现内存 NaN 被 serde_json 序列化成 null、磁盘却是默认值的分裂。
+    #[test]
+    fn set_key_non_finite_window_size_is_sanitized_in_return_value() {
+        let mut s = Settings::default();
+        for raw in ["NaN", "nan", "inf", "-inf", "-Infinity"] {
+            s.set_key_value("window_width", raw);
+            s.set_key_value("window_height", raw);
+            let (w, h) = (s.window_width, s.window_height);
+            assert!(w.is_finite() && h.is_finite(), "{raw} 不应产生非有限尺寸");
+            assert!((w - 480.0).abs() < f64::EPSILON && (h - 900.0).abs() < f64::EPSILON);
+            let v = serde_json::to_value(&s).unwrap();
+            assert!(v["window_width"].is_f64() && v["window_height"].is_f64());
+        }
+        s.set_key_value("window_width", "0");
+        s.set_key_value("window_height", "99999");
+        assert_eq!(s.window_width, WINDOW_MIN_WIDTH);
+        assert_eq!(s.window_height, WINDOW_MAX_SIDE);
     }
 
     /// 完全损坏的 settings.json：先备份 .bak（不静默丢原文件），再回退默认。

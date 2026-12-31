@@ -1872,6 +1872,28 @@ mod tests {
         assert_eq!(cred.channel, CaptchaChannel::App);
     }
 
+    #[test]
+    fn bridge_json_credential_round_trips() {
+        // 网页桥接对齐上游 READ_SCRIPT 后的真实最小产物：token + sub + 补入的 captcha_token / device_id / web 通道
+        let payload = serde_json::json!({
+            "cred": {
+                "access_token": "xat-bridge-token-123456",
+                "refresh_token": "xrt-bridge-123456",
+                "sub": "user-sub-1",
+                "captcha_token": "cap-token-abc",
+                "device_id": "dev-bridge-32chars-abcdef123456",
+                "channel": "web",
+                "client_id": "Xqp0kJBXWhwaTpB6"
+            }
+        });
+        let cookie = crate::login::login_credential_from_report("XUNLEI", &payload).unwrap();
+        let cred = XunleiCredential::parse(&cookie);
+        assert_eq!(cred.access_token, "xat-bridge-token-123456");
+        assert_eq!(cred.device_id, "dev-bridge-32chars-abcdef123456");
+        assert_eq!(cred.captcha_token, "cap-token-abc");
+        assert_eq!(cred.channel, CaptchaChannel::Web);
+    }
+
     #[tokio::test]
     async fn login_rejects_empty_input_before_network() {
         assert!(login_with_password("  ", "password").await.is_err());

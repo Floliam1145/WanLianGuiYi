@@ -89,6 +89,7 @@ const ACCOUNTS = (() => {
   };
 
   let pendingLogin = null; // { platform, sessionId, statusText }
+  let loginStarting = false; // login_start 异步返回前的防重入锁（双击并发防护）
   let pollTimer = 0;
 
   /* ---------------- 小工具 ---------------- */
@@ -674,10 +675,11 @@ const ACCOUNTS = (() => {
   }
 
   async function startLogin(platformId, enterBrowse) {
-    if (pendingLogin) {
+    if (loginStarting || pendingLogin) {
       toast('请先完成或取消当前登录', 'info');
       return;
     }
+    loginStarting = true;
     try {
       const sessionId = await invoke('login_start', { platform: platformId });
       pendingLogin = {
@@ -691,6 +693,8 @@ const ACCOUNTS = (() => {
       schedulePoll();
     } catch (err) {
       toast('打开登录窗口失败：' + errText(err), 'error', 4000);
+    } finally {
+      loginStarting = false;
     }
   }
 
@@ -702,12 +706,14 @@ const ACCOUNTS = (() => {
   async function pollOnce() {
     pollTimer = 0;
     const session = pendingLogin;
-    if (!session || !view.host || !view.host.isConnected) return;
+    if (!session) return; // 即使用户切离账号页也继续轮询到终态（render 内部对断开视图安全跳过）
     try {
       const result = await invoke('login_poll', {
         platform: session.platform,
         sessionId: session.sessionId,
       });
+      // await 期间用户可能已取消并开始了新登录：旧轮询迟到结果绝不能覆盖新会话的 pendingLogin
+      if (pendingLogin !== session) return;
       const status = result && result.status;
       if (status === 'waiting') {
         session.statusText = '等待在登录窗口完成登录…';
@@ -716,9 +722,10 @@ const ACCOUNTS = (() => {
         return;
       }
       if (status === 'logged_in') {
-        pendingLogin = null;
         const cookie = String((result && result.cookie) || '').trim();
-        if (cookie) {
+        // token 平台后端已在 login_complete 落库（account_saved=true）；Cookie/视频平台由这里保存
+        let saved = !!(result && result.account_saved);
+        if (!saved && cookie) {
           try {
             await invoke('account_save', {
               platform: session.platform,
@@ -726,15 +733,28 @@ const ACCOUNTS = (() => {
               cookie,
               accessToken: '',
             });
-          } catch (_) {}
+            saved = true;
+          } catch (e) {
+            if (!session.saveWarned) {
+              session.saveWarned = true;
+              toast('账号保存失败（将自动重试）：' + errText(e), 'error', 5000);
+            }
+          }
         }
+        if (pendingLogin !== session) return;
+        if (!saved) {
+          // 保存失败保留 pendingLogin 继续轮询重试（hub 已是 LoggedIn，下轮直接重试写盘）
+          schedulePoll();
+          return;
+        }
+        pendingLogin = null;
         toast('登录成功，账号已保存', 'success');
         if (VIDEO_PLATFORMS.some((p) => p.id === session.platform)) {
           await loadVideoAccounts();
         } else {
           await loadPlatforms();
         }
-        if (session.enterBrowse) {
+        if (session.enterBrowse && saved) {
           // 点卡片发起：登录成功后进入该网盘浏览
           const p = platformOf(session.platform);
           if (p) openPlatform({ ...p, logged_in: true });
@@ -745,7 +765,7 @@ const ACCOUNTS = (() => {
       toast(status === 'failed' ? '登录失败，请重试' : '登录窗口已关闭，登录已取消', 'error');
       await loadPlatforms();
     } catch (err) {
-      if (!pendingLogin) return;
+      if (pendingLogin !== session) return;
       pendingLogin = null;
       try {
         await invoke('login_cancel', { sessionId: session.sessionId });
