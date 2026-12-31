@@ -1344,6 +1344,9 @@ function buildVideoView() {
 
   const streams = Array.isArray(info.streams) ? info.streams : [];
   if (streams.length) {
+    // 多档清晰度时给出明确的画质选择提示；用户点哪一档就下载哪一档
+    const qualityHint = el('div', 'field-label', streams.length > 1 ? '选择画质 / 档位' : '清晰度');
+    frag.append(qualityHint);
     const list = el('div', 'list list-enter');
     streams.forEach((stream) => {
       const row = el('div', 'list-row file-row');
@@ -1352,15 +1355,19 @@ function buildVideoView() {
       row.append(iconBox);
       const main = el('div', 'list-row-main');
       main.append(el('div', 'list-row-title', String(stream.label || '默认')));
-      main.append(el('div', 'list-row-sub', String(stream.kind || 'mp4').toUpperCase()));
+      const isDash = String(stream.kind || '') === 'dash' || !!stream.audio_url;
+      main.append(el('div', 'list-row-sub', isDash ? '音视频自动合轨 MP4' : String(stream.kind || 'mp4').toUpperCase()));
       row.append(main);
       const actions = el('div', 'file-actions');
       const btn = button('下载', 'btn btn-sm', async () => {
         btn.disabled = true;
         btn.textContent = '已加入';
         try {
-          const ext = String(stream.kind || 'mp4') === 'hls' ? '.ts' : '.mp4';
-          const name = String(info.title || 'video').replace(/[\\/:*?"<>|]/g, '_') + ext;
+          const kind = String(stream.kind || 'mp4');
+          const ext = kind === 'hls' ? '.ts' : '.mp4';
+          const safeTitle = String(info.title || 'video').replace(/[\\/:*?"<>|]/g, '_');
+          const safeLabel = String(stream.label || '').replace(/[\\/:*?"<>|]/g, '_').trim();
+          const name = safeLabel ? safeTitle + '_' + safeLabel + ext : safeTitle + ext;
           await invoke('video_download', {
             url: String(stream.url),
             fileName: name,
@@ -1368,6 +1375,9 @@ function buildVideoView() {
             saveDir: String((Yunx.state.settings && Yunx.state.settings.save_dir) || ''),
             engine: String((Yunx.state.settings && Yunx.state.settings.engine) || 'builtin'),
             threads: currentThreads(),
+            audioUrl: String(stream.audio_url || ''),
+            audioHeaders: Array.isArray(stream.audio_headers) ? stream.audio_headers : [],
+            kind,
           });
           toast('已加入下载队列：' + name, 'success');
         } catch (err) {
@@ -1612,6 +1622,8 @@ function paintJob(key) {
       else if (job.done) {
         setText(textEl, job.path ? '已保存到 ' + job.path : '已完成');
       } else if (job.paused) setText(textEl, '已暂停');
+      else if (job.active && job.phase === 'preparing_ffmpeg') setText(textEl, '正在准备合轨工具…');
+      else if (job.active && job.phase === 'muxing') setText(textEl, '正在合并音视频…');
       else if (job.active && job.phase === 'merging') setText(textEl, '正在合成分片');
       else if (total > 0) setText(textEl, fmtSize(job.downloaded) + ' / ' + fmtSize(total));
       else setText(textEl, fmtSize(job.downloaded));
@@ -2417,7 +2429,7 @@ function patchTaskCard(card, task) {
   const total = taskTotal(task);
   const downloaded = taskDownloaded(task);
   const percent = total > 0 ? Math.min(100, (downloaded * 100) / total) : status === 'done' ? 100 : 0;
-  const merging = status === 'running' && taskPhase(task) === 'merging';
+  const phaseNow = status === 'running' ? taskPhase(task) : '';
 
   card.dataset.status = status;
   setText(ui.name, taskName(task));
@@ -2443,7 +2455,14 @@ function patchTaskCard(card, task) {
     ui.fill.classList.toggle('is-done', status === 'done');
     ui.fill.classList.toggle('is-error', status === 'error');
     setText(ui.metaLeft, total > 0 ? fmtSize(downloaded) + ' / ' + fmtSize(total) : fmtSize(downloaded));
-    setText(ui.metaRight, merging ? '正在合成分片' : (total > 0 ? percent.toFixed(1) + '%' : status === 'done' ? '100%' : ''));
+    const phaseLabel = phaseNow === 'preparing_ffmpeg'
+      ? '正在准备合轨工具…'
+      : phaseNow === 'muxing'
+        ? '正在合并音视频…'
+        : phaseNow === 'merging'
+          ? '正在合成分片'
+          : '';
+    setText(ui.metaRight, phaseLabel || (total > 0 ? percent.toFixed(1) + '%' : status === 'done' ? '100%' : ''));
   }
 
   const savePath = taskSavePath(task);

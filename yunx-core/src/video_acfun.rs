@@ -59,8 +59,29 @@ pub async fn parse(url: &str, cookie: &str) -> Result<VideoInfo> {
     let author = json_str(info.pointer("/user/name"));
     // 封面统一升到 https（Kotlin 版原样透传，协议相对地址在 WebView 里无法解析）
     let cover = secure_url(&json_str(info.get("coverUrl")));
-    let (stream_url, quality) =
-        pick_stream(&info).ok_or_else(|| anyhow!("AcFun 未取到视频流地址"))?;
+    let mut all = pick_all_streams(&info);
+    if all.is_empty() {
+        if let Some(single) = pick_stream(&info) {
+            all.push(single);
+        }
+    }
+    if all.is_empty() {
+        return Err(anyhow!("AcFun 未取到视频流地址"));
+    }
+    let streams: Vec<VideoStream> = all
+        .into_iter()
+        .map(|(stream_url, quality)| {
+            let kind = if stream_url.to_ascii_lowercase().contains(".m3u8") { "hls" } else if stream_url.to_ascii_lowercase().contains(".mp4") { "mp4" } else { "hls" }.to_string();
+            VideoStream {
+                audio_url: String::new(),
+                audio_headers: Vec::new(),
+                label: quality,
+                url: stream_url,
+                kind,
+                headers: media_headers(cookie),
+            }
+        })
+        .collect();
 
     Ok(VideoInfo {
         platform: VideoPlatform::AcFun.name().to_string(),
@@ -68,12 +89,7 @@ pub async fn parse(url: &str, cookie: &str) -> Result<VideoInfo> {
         title,
         author,
         cover,
-        streams: vec![VideoStream {
-            label: quality,
-            url: stream_url,
-            kind: "hls".to_string(),
-            headers: media_headers(cookie),
-        }],
+        streams,
         images: Vec::new(),
         image_headers: Vec::new(),
     })
@@ -300,6 +316,49 @@ fn pick_stream(info: &Value) -> Option<(String, String)> {
     Some((url, quality))
 }
 
+/// 提取 AcFun 全部可用清晰度档位（`representation` 本就是各档独立 m3u8 地址，不是备用线路）。
+/// 返回 `(url, label)` 列表，保持原数组降序并去重 label。
+fn pick_all_streams(info: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let Some(current) = info.get("currentVideoInfo") else { return out };
+    let Some(ks_play) = current.get("ksPlayJson") else { return out };
+    let parsed: Value = match ks_play {
+        Value::String(text) => match serde_json::from_str(text) {
+            Ok(v) => v,
+            Err(_) => return out,
+        },
+        value if value.is_object() => value.clone(),
+        _ => return out,
+    };
+    let Some(sets) = parsed.get("adaptationSet").and_then(Value::as_array) else { return out };
+    for set in sets {
+        let Some(reps) = set.get("representation").and_then(Value::as_array) else { continue };
+        for rep in reps {
+            if !has_url(rep) {
+                continue;
+            }
+            let Some(url) = rep.get("url").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty()) else { continue };
+            let quality = rep
+                .get("qualityType")
+                .and_then(Value::as_str)
+                .map(|v| v.trim().to_uppercase())
+                .filter(|q| !q.is_empty())
+                .unwrap_or_else(|| format!("档位 {}", out.len() + 1));
+            if out.iter().any(|(u, q)| u == url || q == &quality) {
+                continue;
+            }
+            out.push((url.to_string(), quality));
+        }
+    }
+    // 按档位数字降序排列（如 1080 > 720 > 540 > 360），保证最高画质在前；无法解析数字的排最后
+    fn q_num(q: &str) -> u32 {
+        let d: String = q.chars().filter(|c| c.is_ascii_digit()).collect();
+        d.parse::<u32>().unwrap_or(0)
+    }
+    out.sort_by(|a, b| q_num(&b.1).cmp(&q_num(&a.1)));
+    out
+}
+
 /// 该 representation 是否有可用 url
 fn has_url(item: &Value) -> bool {
     item.get("url")
@@ -416,5 +475,24 @@ mod tests {
         assert_eq!(quality, "1080P");
         // 没有流地址时返回 None（由调用方抛「未取到视频流地址」）
         assert!(pick_stream(&serde_json::json!({"currentVideoInfo": {}})).is_none());
+
+        // 少档夹具（2 档不足 4 档）：全部档位 2 档都列出，不丢档
+        assert_eq!(pick_all_streams(&info).len(), 2);
+        assert_eq!(pick_all_streams(&serde_json::json!({"currentVideoInfo": {}})), Vec::<(String, String)>::new());
+
+        // 5 档夹具：全部 5 档都作为可选画质返回，不再只给第 4 档
+        let five = serde_json::json!({ "currentVideoInfo": { "ksPlayJson": {
+            "adaptationSet": [{ "representation": [
+                { "url": "https://cdn/1080p+.m3u8", "qualityType": "1080p+" },
+                { "url": "https://cdn/1080p.m3u8", "qualityType": "1080p" },
+                { "url": "https://cdn/720p.m3u8", "qualityType": "720p" },
+                { "url": "https://cdn/540p.m3u8", "qualityType": "540p" },
+                { "url": "https://cdn/360p.m3u8", "qualityType": "360p" }
+            ] }]
+        } } });
+        let all5 = pick_all_streams(&five);
+        let labels: Vec<&str> = all5.iter().map(|x| x.1.as_str()).collect();
+        assert_eq!(all5.len(), 5);
+        assert_eq!(labels, vec!["1080P+", "1080P", "720P", "540P", "360P"]);
     }
 }

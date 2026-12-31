@@ -348,6 +348,8 @@ async fn parse_fid(fid: &str, cookie: &str) -> Result<VideoInfo> {
         let fallback = https_url(&as_str(data, "stream_url"));
         if !fallback.is_empty() {
             streams.push(VideoStream {
+        audio_url: String::new(),
+        audio_headers: Vec::new(),
                 label: "默认".to_string(),
                 kind: stream_kind(&fallback).to_string(),
                 url: fallback,
@@ -399,12 +401,16 @@ fn streams_from_urls(urls: &Value, media_headers: &[(String, String)]) -> Vec<Vi
         if kind == "hls" {
             score = score.saturating_sub(5);
         }
-        candidates.push((score, label.to_string(), url, kind));
+        candidates.push((score, label, url, kind));
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    let mut seen_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
     candidates
         .into_iter()
+        .filter(|(_, label, _, _)| seen_labels.insert(label.clone()))
         .map(|(_, label, url, kind)| VideoStream {
+            audio_url: String::new(),
+            audio_headers: Vec::new(),
             label,
             url,
             kind,
@@ -413,23 +419,24 @@ fn streams_from_urls(urls: &Value, media_headers: &[(String, String)]) -> Vec<Vi
         .collect()
 }
 
-/// 从码率 key 推断清晰度：`mp4_720p_mp4` → (90, "720P")。
-fn quality_of_key(key: &str) -> (u32, &'static str) {
-    let key = key.to_ascii_lowercase();
-    if key.contains("1080") {
-        (100, "1080P")
-    } else if key.contains("720") {
-        (90, "720P")
-    } else if key.contains("hd") {
-        (80, "高清")
-    } else if key.contains("ld") || key.contains("sd") {
-        (70, "标清")
-    } else if key.contains("m3u8") || key.contains("hls") {
-        (60, "HLS")
-    } else if key.contains("mp4") {
-        (50, "默认")
+/// 从码率 key 推断清晰度 `(排序分, 标签)`。
+fn quality_of_key(key: &str) -> (u32, String) {
+    let k = key.to_ascii_lowercase();
+    if k.contains("m3u8") || k.contains("hls") {
+        // 统一 HLS 键用各自原始 key 作标签（区分清晰度且避免多档 HLS 被同名合并丢档）
+        (60, format!("HLS · {key}"))
+    } else if k == "mp4_1080p_mp4" || k.contains("1080") {
+        (100, "1080P".to_string())
+    } else if k == "mp4_720p_mp4" || k.contains("720") {
+        (90, "720P".to_string())
+    } else if k == "mp4_hd_mp4" || k == "stream_hd" || k.contains("hd") {
+        (80, "高清".to_string())
+    } else if k == "mp4_ld_mp4" || k == "stream" || k.contains("ld") || k.contains("sd") {
+        (70, "标清".to_string())
+    } else if k.contains("mp4") {
+        (50, "MP4".to_string())
     } else {
-        (10, "默认")
+        (20, key.to_string())
     }
 }
 
@@ -624,6 +631,27 @@ fn mid2id(mid: &str) -> String {
 // ---------------------------------------------------------------------------
 // 单测（纯 URL / mid 解析，不联网）
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod quality_label_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn weibo_streams_labels_dedup_and_map_stream_to_sd() {
+        let urls = json!({
+            "mp4_1080p_mp4": "https://cdn/1080.mp4",
+            "mp4_720p_mp4": "https://cdn/720.mp4",
+            "stream_hd": "https://cdn/hd_a.mp4",
+            "mp4_hd_mp4": "https://cdn/hd_b.mp4",
+            "stream": "https://cdn/ld.mp4"
+        });
+        let out = streams_from_urls(&urls, &[]);
+        let labels: Vec<&str> = out.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["1080P", "720P", "高清", "标清"], "同名高清档位合并去重、裸 stream 归为标清且顺序清晰降序");
+        assert_eq!(out[2].url, "https://cdn/hd_a.mp4", "hd 排序 tie 稳定且选高分项");
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -29,7 +29,7 @@
 
 ### 中文
 
-- **多平台解析**：夸克、UC、百度、天翼 139、光鸭、蓝奏（含优享）、115、123、天翼 189、迅雷；B 站、AcFun、抖音、快手、微博、小红书、Pixiv 视频与图集；GitHub 直链与任意 HTTP(S) 链接（自动识别文件名与大小）。
+- **多平台解析与画质选择**：夸克、UC、百度、天翼 139、光鸭、蓝奏（含优享）、115、123、天翼 189、迅雷；B 站（登录解锁 1080P 等多档 DASH 画质，自动合轨成 MP4）、AcFun、抖音、微博、小红书等多档可选，快手等单源平台保持原画解析；GitHub 与任意 HTTP(S) 直链（自动识别文件名与大小）。
 - **三种下载引擎**：内置多线程分片（64 KB 级连续进度、分片合并完整性校验、失败自动回退单流）、Aria2、Gopeed（一键自动部署引擎、各自独立线程数、HLS/m3u8 支持）。
 - **好用的任务管理**：暂停、继续、重试、取消与删除；已完成任务一键「打开所在位置」（按系统默认文件管理器打开，支持 Arke 等第三方文件管理器）；删除任务可选「同时删除本地文件」（默认不勾选，文件被占用时可保留记录重试）。
 - **账号与内嵌登录**：内置网页登录（无需跳转系统浏览器）、账密/短信登录与手动填 Cookie；登录后可直接浏览个人盘、目录搜索与取链下载。
@@ -38,7 +38,7 @@
 
 ### English
 
-- **Multi-platform parsing**: Quark, UC, Baidu, Tianyi 139, GuangYa, Lanzou (incl. premium), 115, 123, Tianyi 189, Xunlei; Bilibili, AcFun, Douyin, Kuaishou, Weibo, Xiaohongshu, Pixiv; GitHub and direct HTTP(S) links (filename & size detection).
+- **Multi-platform parsing & quality choice**: Quark, UC, Baidu, Tianyi 139, GuangYa, Lanzou (incl. premium), 115, 123, Tianyi 189, Xunlei; Bilibili (1080P and multi-tier DASH after sign-in, auto-merged to MP4 via ffmpeg), AcFun, Douyin, Weibo, Xiaohongshu quality tiers where available; GitHub and direct HTTP(S) links.
 - **Three download engines**: built-in multi-thread chunked engine (smooth progress, merge verification, single-stream fallback), Aria2 and Gopeed (one-click setup, independent thread settings, HLS/m3u8).
 - **Task management**: pause, resume (restart), retry, cancel and remove; **Open file location** honors your default file manager from the Windows Registry (including third-party managers such as Arke); optional **delete local file** when removing tasks (off by default, safe retry if the file is locked).
 - **Accounts & embedded sign-in**: embedded web login, password / SMS login and manual Cookie; browse personal drives with breadcrumb navigation, search and link-preview download.

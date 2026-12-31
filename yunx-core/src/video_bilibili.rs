@@ -1,18 +1,9 @@
-//! 哔哩哔哩（Bilibili）视频解析。
+//! 哔哩哔哩（Bilibili）视频解析（支持登录多档画质选择）。
 //!
-//! 移植自 Kotlin 版 `core/src/main/kotlin/com/yunx/app/data/network/video/BilibiliParser.kt`。
-//!
-//! 数据来源（均为公开的 web 接口，未登录也能用）：
-//! 1. `x/web-interface/view` 取 bvid/aid/cid/标题/作者/封面；
-//! 2. `x/player/playurl?fnval=1&platform=html5&high_quality=1` 取 **单文件** `durl` 直链。
-//!
-//! ★ 为什么用 `fnval=1` 而不是默认的 DASH：DASH 是音视频 **分离** 的两路流，需要 ffmpeg 或
-//!   MediaMuxer 之类的能力合轨才能得到一个可播放文件。Rust 通用层的 [`crate::video::VideoStream`]
-//!   只有一条 URL、没有音轨字段，所以这里沿用 Kotlin 版的「单文件」路径：能直接下载播放，
-//!   代价是清晰度偏低。Kotlin 登录后优先走的 DASH 分轨未移植（详见交付说明里的「已知差异」）。
-//!
-//! ★ Kotlin 版没有实现 WBI 签名（playurl 走的是无需签名的 html5 单文件接口），这里保持一致，
-//!   不额外引入签名逻辑（实测匿名请求也能拿到 720P 的 durl）。
+//! - 已登录时优先请求 DASH 分轨接口（`fnval=4048`），把当前账号可用档位全部列出（优先 H.264/avc 编码，
+//!   配最高码率音轨），每条流携带 `audio_url` 交给任务管理器双轨下载后用 ffmpeg 无损合轨成 MP4；
+//! - 未登录 / DASH 不可用（番剧、付费或风控）时回退原 `fnval=1` 单文件 `durl` 路径（单文件最高通常 720P）。
+//! - `playurl` 接口实测带登录 Cookie 无需 WBI 签名即可返回 DASH 档位。
 
 use std::time::Duration;
 
@@ -88,7 +79,34 @@ pub async fn parse(url: &str, cookie: &str) -> Result<VideoInfo> {
     // 封面统一升到 https（Kotlin 版仅补全 `//` 协议相对地址，http 封面在 WebView 里会被拦）
     let cover = secure_url(data.get("pic").and_then(Value::as_str).unwrap_or(""));
 
-    // 2) 取单文件直链：qn=80 是 Kotlin 版的策略（未登录实际会被降到 360P/480P 等低档）
+    // 2) 已登录优先 DASH 多档画质（1080P/720P 等按账号权限全部列出，供前端选择；下载时合轨）
+    if cookie.contains("SESSDATA=") {
+        let dash_url = format!(
+            "{PLAY_URL}?bvid={}&cid={cid}&qn=120&fnval=4048&fnver=0&fourk=1",
+            urlencoding::encode(&bvid)
+        );
+        if let Ok(dash_json) = get_json(&client, &dash_url, cookie, "B站取高清分轨流").await {
+            if dash_json.get("code").and_then(Value::as_i64).unwrap_or(-1) == 0 {
+                if let Some(dash) = dash_json.get("data").and_then(|d| d.get("dash")) {
+                    let dash_streams = streams_from_dash(dash, cookie);
+                    if !dash_streams.is_empty() {
+                        return Ok(VideoInfo {
+                            platform: VideoPlatform::Bilibili.name().to_string(),
+                            platform_label: VideoPlatform::Bilibili.label().to_string(),
+                            title,
+                            author,
+                            cover,
+                            streams: dash_streams,
+                            images: Vec::new(),
+                            image_headers: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) 回退单文件直链（未登录 / DASH 不可用）：qn=80 请求（未登录实际会被降到 360P~720P）
     let play_url = format!(
         "{PLAY_URL}?bvid={}&cid={cid}&qn=80&fnval=1&fnver=0&fourk=1&platform=html5&high_quality=1",
         urlencoding::encode(&bvid)
@@ -473,6 +491,8 @@ fn build_streams(durl: &[Value], quality: &str, cookie: &str) -> Result<Vec<Vide
             format!("{quality} 第{}/{}段", index + 1, total)
         };
         streams.push(VideoStream {
+            audio_url: String::new(),
+            audio_headers: Vec::new(),
             label,
             url: https_url(url),
             kind: "mp4".to_string(),
@@ -483,6 +503,87 @@ fn build_streams(durl: &[Value], quality: &str, cookie: &str) -> Result<Vec<Vide
         bail!("B站直链为空（可能需要登录或已被风控）");
     }
     Ok(streams)
+}
+
+fn dash_item_url(item: &Value) -> Option<String> {
+    let raw = item
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && *s != "null")
+        .or_else(|| {
+            item.get("base_url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty() && *s != "null")
+        })?;
+    Some(https_url(raw))
+}
+
+/// 从 DASH JSON 组装可选画质流列表（纯函数，便于单测）。
+///
+/// - 音轨取码率 `bandwidth` 最高的一条；若无可用音轨返回空列表（由调用方回退单文件流，避免下到无声视频）；
+/// - 视频按清晰度 `id` 分组去重：同档优先选 `codecs` 为 `avc`（H.264）的流以兼容主流播放器，多条同编码选码率最大；
+/// - 输出按清晰度 `id` 降序（最高画质在最上面），每条 `kind = "dash"` 并带上 `audio_url`。
+fn streams_from_dash(dash: &Value, cookie: &str) -> Vec<VideoStream> {
+    let Some(videos) = dash.get("video").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let Some(audios) = dash.get("audio").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let best_audio = audios
+        .iter()
+        .filter_map(|a| {
+            let url = dash_item_url(a)?;
+            let bw = a.get("bandwidth").and_then(Value::as_u64).unwrap_or(0);
+            Some((bw, url))
+        })
+        .max_by_key(|(bw, _)| *bw);
+    let Some((_, audio_url)) = best_audio else {
+        return Vec::new();
+    };
+
+    // 按清晰度 id 收集候选并选每档最优编码
+    let mut by_id: std::collections::BTreeMap<i64, (u64, bool, String, String)> = std::collections::BTreeMap::new();
+    for v in videos {
+        let Some(id) = v.get("id").and_then(Value::as_i64).filter(|id| *id > 0) else { continue };
+        let Some(url) = dash_item_url(v) else { continue };
+        let bw = v.get("bandwidth").and_then(Value::as_u64).unwrap_or(0);
+        let codecs = v.get("codecs").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let is_avc = codecs.starts_with("avc");
+        let is_better = match by_id.get(&id) {
+            None => true,
+            Some((cur_bw, cur_is_avc, _, _)) => {
+                // avc 优先于非 avc；同编码下码率大者优
+                (is_avc && !*cur_is_avc) || (is_avc == *cur_is_avc && bw > *cur_bw)
+            }
+        };
+        if is_better {
+            let codec_tag = if is_avc {
+                String::new()
+            } else if codecs.starts_with("hvc") || codecs.starts_with("hev") {
+                " · HEVC".to_string()
+            } else if codecs.starts_with("av01") || codecs.starts_with("av1") {
+                " · AV1".to_string()
+            } else {
+                String::new()
+            };
+            by_id.insert(id, (bw, is_avc, url, codec_tag));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (id, (_bw, _is_avc, url, tag)) in by_id.iter().rev() {
+        out.push(VideoStream {
+            label: format!("{}{}", quality_label(*id), tag),
+            url: url.clone(),
+            kind: "dash".to_string(),
+            headers: media_headers(cookie),
+            audio_url: audio_url.clone(),
+            audio_headers: media_headers(cookie),
+        });
+    }
+    out
 }
 
 /// B 站清晰度编号 → 展示文案（与 Kotlin 版 `qualityLabel` 逐档一致）
@@ -616,6 +717,38 @@ mod tests {
         // 全部为空 = 风控/需要登录
         let empty = vec![json!({"url": ""})];
         assert!(build_streams(&empty, "", "").is_err());
+    }
+
+    #[test]
+    fn dash_builds_sorted_multi_quality_streams_with_avc_preference() {
+        use serde_json::json;
+        let dash = json!({
+            "video": [
+                { "id": 64, "codecs": "avc1.64001f", "bandwidth": 400, "baseUrl": "//cdn/64_avc.m4s" },
+                { "id": 80, "codecs": "hvc1.1.6", "bandwidth": 900, "baseUrl": "//cdn/80_hevc.m4s" },
+                { "id": 80, "codecs": "avc1.640033", "bandwidth": 700, "baseUrl": "https://cdn/80_avc.m4s" },
+                { "id": 16, "codecs": "avc1.64001e", "bandwidth": 100, "base_url": "//cdn/16_avc.m4s" }
+            ],
+            "audio": [
+                { "id": 30216, "bandwidth": 60000, "baseUrl": "//cdn/a_low.m4s" },
+                { "id": 30280, "bandwidth": 192000, "base_url": "//cdn/a_high.m4s" }
+            ]
+        });
+        let streams = streams_from_dash(&dash, "SESSDATA=fake");
+        assert_eq!(streams.len(), 3);
+        assert_eq!(streams[0].label, "1080P");
+        assert_eq!(streams[0].url, "https://cdn/80_avc.m4s", "同档优先选 avc 编码而非高码率 HEVC");
+        assert_eq!(streams[1].label, "720P");
+        assert_eq!(streams[2].label, "360P");
+        for s in &streams {
+            assert_eq!(s.kind, "dash");
+            assert_eq!(s.audio_url, "https://cdn/a_high.m4s", "所有档都应配最高码率音轨");
+            assert!(s.headers.iter().any(|(k, v)| k == "Cookie" && v == "SESSDATA=fake"));
+        }
+
+        // 无音轨时返回空列表以回退单文件路径，避免下到无声视频
+        let no_audio = json!({ "video": [{ "id": 80, "baseUrl": "//cdn/v.m4s" }], "audio": [] });
+        assert!(streams_from_dash(&no_audio, "").is_empty());
     }
 
     #[test]

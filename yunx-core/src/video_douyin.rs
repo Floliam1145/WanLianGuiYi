@@ -624,8 +624,9 @@ async fn resolve_streams(
     if let Some(play_addr) = play_addr {
         // 优先走 play 端点：能同时拿到无水印直链与真实文件大小
         if let Some(video_id) = extract_play_token(play_addr) {
-            if let Some(stream) = probe_play(client, &video_id, media_headers).await {
-                return vec![stream];
+            let streams = probe_play(client, &video_id, media_headers).await;
+            if !streams.is_empty() {
+                return streams;
             }
         }
         // 回退：直接用 play_addr 直链，playwm → play 去水印
@@ -664,12 +665,35 @@ async fn resolve_streams(
 ///
 /// 用 `Range: bytes=0-1` 只取 1 字节，从 `Content-Range` / `Content-Length` 拿总长度；
 /// 单路失败（超时 / 被拒）不影响其它清晰度。
+/// 从探测结果里挑不同的转码档位（纯函数）：按 ratio 清晰度从高到低排列，**按文件总大小去重**。
+///
+/// 为什么按 size 去重：抖音 `aweme/v1/play?ratio=` 对不支持的 ratio 会回退下发同一个转码文件，
+/// 若只看 ratio 参数会列出 4 档实际下到同一个文件；同体积视为同一文件保留较高 ratio 标签。
+fn select_distinct_ratios(
+    mut cands: Vec<(u64, String, &str)>,
+    media_headers: &[(String, String)],
+) -> Vec<VideoStream> {
+    fn ratio_num(r: &str) -> u64 {
+        r.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().unwrap_or(0)
+    }
+    cands.sort_by(|a, b| ratio_num(b.2).cmp(&ratio_num(a.2)));
+    let mut seen_sizes: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (size, url, ratio) in cands {
+        if size == 0 || !seen_sizes.insert(size) {
+            continue;
+        }
+        out.push(make_stream(&ratio.to_uppercase(), &url, media_headers));
+    }
+    out
+}
+
 async fn probe_play(
     client: &Client,
     video_id: &str,
     media_headers: &[(String, String)],
-) -> Option<VideoStream> {
-    let mut best: Option<(u64, String, &'static str)> = None;
+) -> Vec<VideoStream> {
+    let mut cands: Vec<(u64, String, &str)> = Vec::new();
     for ratio in PLAY_RATIOS {
         let url = format!(
             "https://aweme.snssdk.com/aweme/v1/play/?video_id={}&ratio={}",
@@ -691,13 +715,10 @@ async fn probe_play(
         if size == 0 {
             continue;
         }
-        // 直链经 302 落到 CDN，用响应最终地址（reqwest 默认已跟随重定向）
         let final_url = response.url().to_string();
-        if best.as_ref().is_none_or(|(best_size, _, _)| size > *best_size) {
-            best = Some((size, final_url, ratio));
-        }
+        cands.push((size, final_url, ratio));
     }
-    best.map(|(_, url, ratio)| make_stream(&ratio.to_uppercase(), &url, media_headers))
+    select_distinct_ratios(cands, media_headers)
 }
 
 /// 有 `uri` 用 `uri`，否则遍历 `url_list` 从 `video_id` 查询参数里取（对应 Kotlin `extractPlayToken`）。
@@ -756,6 +777,8 @@ fn response_total_size(headers: &HeaderMap) -> u64 {
 /// 组装一条 `VideoStream`：按地址后缀判断 mp4 / hls。
 fn make_stream(label: &str, url: &str, headers: &[(String, String)]) -> VideoStream {
     VideoStream {
+        audio_url: String::new(),
+        audio_headers: Vec::new(),
         label: label.to_string(),
         url: url.to_string(),
         kind: if url.contains(".m3u8") {
@@ -884,6 +907,25 @@ fn status_error(what: &str, status: u16) -> anyhow::Error {
 }
 
 // ----------------------------------------------------------------------------- 单测
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    #[test]
+    fn distinct_ratios_dedup_by_size_and_order_desc() {
+        let cands = vec![
+            (1000u64, "https://cdn/360.mp4".to_string(), "360p"),
+            (5000u64, "https://cdn/1080.mp4".to_string(), "1080p"),
+            (5000u64, "https://cdn/same-as-1080.mp4".to_string(), "720p"), // 与 1080p 同体积 = 回退同文件
+            (3000u64, "https://cdn/540.mp4".to_string(), "540p"),
+        ];
+        let out = select_distinct_ratios(cands, &[]);
+        let labels: Vec<&str> = out.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["1080P", "540P", "360P"], "同体积回退档去重（720p 去掉），不同体积的档位都保留且降序");
+        assert_eq!(out[0].url, "https://cdn/1080.mp4");
+    }
+}
 
 #[cfg(test)]
 mod tests {

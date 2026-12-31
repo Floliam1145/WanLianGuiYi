@@ -76,10 +76,16 @@ pub struct VideoStream {
     /// 清晰度标签（如 "1080P" / "720P" / "原画"）
     pub label: String,
     pub url: String,
-    /// "hls" | "mp4"
+    /// "hls" | "mp4" | "dash"（dash = 音视频分轨，需配合 audio_url 下载后合轨）
     pub kind: String,
     /// 下载该流需要的额外请求头（Referer/Cookie 等）
     pub headers: Vec<(String, String)>,
+    /// DASH 等音视频分轨流的音频轨地址；空串表示单流（无需合轨）
+    #[serde(default)]
+    pub audio_url: String,
+    /// 音轨下载请求头（为空时复用 headers）
+    #[serde(default)]
+    pub audio_headers: Vec<(String, String)>,
 }
 
 /// 解析结果。

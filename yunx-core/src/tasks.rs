@@ -119,6 +119,15 @@ struct StoredTask {
     /// 请求头（Cookie/UA 等），恢复下载必须携带。**明文落盘**，见文件头差异说明 1。
     #[serde(default)]
     headers: Vec<(String, String)>,
+    /// DASH 音视频分轨任务的音频轨地址（非空 = 需下载双轨并合轨为单个 MP4）
+    #[serde(default)]
+    audio_url: String,
+    /// 音轨请求头（为空复用 headers）
+    #[serde(default)]
+    audio_headers: Vec<(String, String)>,
+    /// 强制按 HLS 处理（用于 URL 不含 .m3u8 字样的 m3u8 播放列表，避免误判成 mp4）
+    #[serde(default)]
+    force_hls: bool,
 }
 
 /// 运行期记录：持久化数据 + 本次运行的序号 / 节流时间 / 速度采样器。
@@ -305,6 +314,24 @@ impl TaskManager {
         engine: String,
         threads: u32,
     ) -> Result<u64> {
+        self.add_with_options(url, file_name, headers, save_dir, engine, threads, None, Vec::new(), false)
+            .await
+    }
+
+    /// 带扩展选项入队：`audio_url` 非空表示 DASH 音视频分轨任务（下完双轨自动 ffmpeg 合轨）；
+    /// `force_hls=true` 强制走 HLS 下载（解决无 .m3u8 后缀播放列表误判）。`add` 默认全关，完全兼容老调用。
+    pub async fn add_with_options(
+        &self,
+        url: String,
+        file_name: String,
+        headers: Vec<(String, String)>,
+        save_dir: String,
+        engine: String,
+        threads: u32,
+        audio_url: Option<String>,
+        audio_headers: Vec<(String, String)>,
+        force_hls: bool,
+    ) -> Result<u64> {
         let url = url.trim().to_string();
         if url.is_empty() {
             bail!("下载链接为空");
@@ -347,6 +374,9 @@ impl TaskManager {
                 save_dir,
                 threads: threads.clamp(1, 16384),
                 headers,
+                audio_url: audio_url.unwrap_or_default().trim().to_string(),
+                audio_headers,
+                force_hls,
             };
             st.tasks.insert(id, TaskRecord::from_stored(data));
             persist(&self.inner.tasks_path, &st);
@@ -576,6 +606,11 @@ impl TaskManager {
     ///
     /// 只有「任务仍处于本次运行（seq 匹配）且状态 running」时才写入，避免暂停/取消后的旧回调污染状态。
     fn report_progress(&self, id: u64, seq: u64, downloaded: u64, total: u64, merging: bool) {
+        let phase = if merging { "merging" } else { "" };
+        self.report_progress_with_phase(id, seq, downloaded, total, phase);
+    }
+
+    fn report_progress_with_phase(&self, id: u64, seq: u64, downloaded: u64, total: u64, phase: &str) {
         let now = Instant::now();
         let mut emit_task = None;
         {
@@ -593,10 +628,11 @@ impl TaskManager {
                     }
                     rec.data.task.downloaded = downloaded;
                     rec.data.task.speed = rec.meter.sample(now, downloaded);
-                    // 阶段变化（进入/离开「正在合成分片」）必须立刻 emit，不受节流影响
-                    let new_phase = if merging { "merging" } else { "" };
-                    let phase_changed = rec.data.task.phase != new_phase;
-                    rec.data.task.phase = new_phase.to_string();
+                    // 阶段变化（如合成分片/合轨/准备组件）必须立刻 emit，不受节流影响
+                    let phase_changed = rec.data.task.phase != phase;
+                    if phase_changed {
+                        rec.data.task.phase = phase.to_string();
+                    }
                     if phase_changed
                         || now.duration_since(rec.last_emit) >= Duration::from_millis(EMIT_INTERVAL_MS)
                     {
@@ -613,6 +649,36 @@ impl TaskManager {
         if let Some(task) = emit_task {
             emit(&self.inner, task);
         }
+    }
+
+    /// 仅更新阶段提示 `phase`（不改动 downloaded/total/速度），立即触发事件与落盘（用于「准备合轨组件 / 合并音视频」等提示）。
+    pub(crate) fn set_phase_hint(&self, id: u64, seq: u64, phase: &str) {
+        let mut changed_task = None;
+        {
+            let mut st = lock(&self.inner.state);
+            if let Some(rec) = st.tasks.get_mut(&id) {
+                if rec.run_seq == seq && rec.data.task.status == STATUS_RUNNING && rec.data.task.phase != phase {
+                    rec.data.task.phase = phase.to_string();
+                    rec.last_emit = Instant::now();
+                    changed_task = Some(rec.data.task.clone());
+                }
+            }
+            if changed_task.is_some() {
+                persist(&self.inner.tasks_path, &st);
+            }
+        }
+        if let Some(t) = changed_task {
+            emit(&self.inner, t);
+        }
+    }
+
+    /// 当前运行序号是否仍处于下载中（用于双轨下载各阶段之间检查是否已被暂停/取消）。
+    pub(crate) fn is_run_active(&self, id: u64, seq: u64) -> bool {
+        let st = lock(&self.inner.state);
+        st.tasks
+            .get(&id)
+            .map(|rec| rec.run_seq == seq && rec.data.task.status == STATUS_RUNNING)
+            .unwrap_or(false)
     }
 
     /// 下载成功：running → done，写回 save_path / 最终大小 / 清空 error。
@@ -679,8 +745,23 @@ pub async fn run_download(mgr: &TaskManager, id: u64) -> Result<PathBuf> {
         bail!("任务 {id} 没有下载链接");
     }
 
-    // HLS（.m3u8/.m3u 转码流）交给 `crate::hls` 走播放列表下载，不做 Range 分片
-    if is_hls_url(&url) {
+    // DASH 音视频分轨任务（如 B 站高清）：下载双轨后用 ffmpeg 无损合轨为单个 MP4
+    if !rec.data.audio_url.trim().is_empty() {
+        let staging = staging_path(id, &save_dir_path(&rec.data.save_dir));
+        match dash_transfer(mgr, &rec, seq, &staging).await {
+            Ok(path) => {
+                mgr.finish_ok(id, seq, &path);
+                return Ok(path);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+        }
+    }
+
+    // HLS（.m3u8/.m3u 转码流或显式 kind=hls 标记）交给 `crate::hls` 走播放列表下载，不做 Range 分片
+    if rec.data.force_hls || is_hls_url(&url) {
         let path = hls_transfer(mgr, &rec, seq).await?;
         mgr.finish_ok(id, seq, &path);
         return Ok(path);
@@ -968,6 +1049,116 @@ async fn fresh_headers_for_transfer(headers: &[(String, String)]) -> Vec<(String
 /// 用 staging 目录的原因：`download.rs` 的分片文件按 `.{file_name}.part{i}` 命名，
 /// 若文件名带子目录（文件夹下载保持目录结构）会和 part 命名拼歪；staging 内用扁平文件名最稳。
 /// 断点续传差异见文件头第 2 条（每次从 0 重下）。
+/// DASH 音视频分轨下载并合轨：并发下载视频轨与音频轨到 staging → ffmpeg `-c copy` 合成 MP4 → 移到目标位置。
+///
+/// - 复用内置分片下载器下两路流（支持进度平滑汇总、暂停/取消时 JoinSet 中止分片）；
+/// - 首次无本地 ffmpeg 时自动下载部署（阶段提示 `preparing_ffmpeg`），合轨阶段提示 `muxing`；
+/// - 绝不在音轨缺失/合轨失败时把无声视频当成功结果返回。
+async fn dash_transfer(
+    mgr: &TaskManager,
+    rec: &TaskRecord,
+    seq: u64,
+    staging: &Path,
+) -> Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let id = rec.data.task.id;
+    let dir = save_dir_path(&rec.data.save_dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("创建保存目录失败：{}", dir.display()))?;
+    let _ = std::fs::remove_dir_all(staging);
+    let v_dir = staging.join("v");
+    let a_dir = staging.join("a");
+    std::fs::create_dir_all(&v_dir).ok();
+    std::fs::create_dir_all(&a_dir).ok();
+
+    // 1) 确保合轨工具 ffmpeg 就绪（已部署则直接返回，几乎零耗时）
+    mgr.set_phase_hint(id, seq, "preparing_ffmpeg");
+    let ffmpeg = crate::ffmpeg::ensure_ffmpeg(|_, _| {}).await?;
+    if !mgr.is_run_active(id, seq) {
+        bail!("任务已暂停或取消");
+    }
+    mgr.set_phase_hint(id, seq, "");
+
+    // 2) 并发下载视频轨与音轨（两路各自独立目录避免分片命名冲突，原子量汇总总进度）
+    let v_url = rec.data.task.url.clone();
+    let a_url = rec.data.audio_url.clone();
+    let v_headers = fresh_headers_for_transfer(&rec.data.headers).await;
+    let a_headers = if rec.data.audio_headers.is_empty() {
+        v_headers.clone()
+    } else {
+        rec.data.audio_headers.clone()
+    };
+    let threads_v = ((rec.data.threads.clamp(2, 64)) / 2).max(1) as usize;
+    let threads_a = ((rec.data.threads.clamp(2, 32)) / 2).max(1) as usize;
+
+    let dl_v = Arc::new(AtomicU64::new(0));
+    let dl_a = Arc::new(AtomicU64::new(0));
+    let tot_v = Arc::new(AtomicU64::new(0));
+    let tot_a = Arc::new(AtomicU64::new(0));
+
+    let report_pair = {
+        let (dv, da, tv, ta) = (dl_v.clone(), dl_a.clone(), tot_v.clone(), tot_a.clone());
+        move || {
+            let sum_dl = dv.load(Ordering::Relaxed).saturating_add(da.load(Ordering::Relaxed));
+            let sum_tot = tv.load(Ordering::Relaxed).saturating_add(ta.load(Ordering::Relaxed));
+            mgr.report_progress_with_phase(id, seq, sum_dl, sum_tot, "");
+        }
+    };
+    let rp_v = report_pair.clone();
+    let rp_a = report_pair;
+
+    let v_task = download::fetch_to_file_parallel(
+        &v_url,
+        "video_stream.m4s",
+        &v_dir,
+        &v_headers,
+        threads_v,
+        move |p| {
+            dl_v.store(p.downloaded, Ordering::Relaxed);
+            if let Some(t) = p.total {
+                tot_v.store(t, Ordering::Relaxed);
+            }
+            rp_v();
+        },
+    );
+    let a_task = download::fetch_to_file_parallel(
+        &a_url,
+        "audio_stream.m4s",
+        &a_dir,
+        &a_headers,
+        threads_a,
+        move |p| {
+            dl_a.store(p.downloaded, Ordering::Relaxed);
+            if let Some(t) = p.total {
+                tot_a.store(t, Ordering::Relaxed);
+            }
+            rp_a();
+        },
+    );
+    let (v_path, a_path) = tokio::try_join!(v_task, a_task)
+        .map_err(|e| anyhow!("音视频分轨下载失败：{e:#}"))?;
+    if !mgr.is_run_active(id, seq) {
+        bail!("任务已暂停或取消");
+    }
+
+    // 3) ffmpeg 无损合轨（阶段提示 muxing，并显示 100% 进度）
+    let total_bytes = std::fs::metadata(&v_path).map(|m| m.len()).unwrap_or(0)
+        .saturating_add(std::fs::metadata(&a_path).map(|m| m.len()).unwrap_or(0));
+    mgr.set_phase_hint(id, seq, "muxing");
+    mgr.report_progress_with_phase(id, seq, total_bytes, total_bytes, "muxing");
+    let out_mp4 = staging.join("merged_output.mp4");
+    crate::ffmpeg::mux_mp4(&ffmpeg, &v_path, &a_path, &out_mp4).await?;
+    if !mgr.is_run_active(id, seq) {
+        bail!("任务已暂停或取消");
+    }
+
+    // 4) 移到最终文件位置（同名自动编号）并清理临时流
+    let target = prepare_save_target(&dir, &rec.data.task.name)?;
+    let target = move_file(&out_mp4, &target)?;
+    let _ = std::fs::remove_dir_all(staging);
+    Ok(target)
+}
+
 async fn builtin_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Result<PathBuf> {
     let id = rec.data.task.id;
     let dir = save_dir_path(&rec.data.save_dir);
@@ -1892,6 +2083,9 @@ mod tests {
         running.status = STATUS_RUNNING.to_string();
         running.created_at = 100;
         let stored = StoredTask {
+            audio_url: String::new(),
+            audio_headers: Vec::new(),
+            force_hls: false,
             task: running,
             save_dir: "C:/Downloads".to_string(),
             threads: 8,
@@ -2003,6 +2197,9 @@ mod tests {
         {
             let mut st = lock(&manager.inner.state);
             st.tasks.insert(9001, TaskRecord::from_stored(StoredTask {
+            audio_url: String::new(),
+            audio_headers: Vec::new(),
+            force_hls: false,
                 task: task.clone(),
                 save_dir: out_dir.to_string_lossy().into_owned(),
                 threads: 4,
@@ -2025,6 +2222,9 @@ mod tests {
         task.status = STATUS_PAUSED.to_string();
         task.save_path.clear();
         lock(&manager.inner.state).tasks.insert(9001, TaskRecord::from_stored(StoredTask {
+            audio_url: String::new(),
+            audio_headers: Vec::new(),
+            force_hls: false,
             task: task.clone(),
             save_dir: out_dir.to_string_lossy().into_owned(),
             threads: 4,
@@ -2055,6 +2255,9 @@ mod tests {
         {
             let mut st = lock(&manager.inner.state);
             st.tasks.insert(7001, TaskRecord::from_stored(StoredTask {
+            audio_url: String::new(),
+            audio_headers: Vec::new(),
+            force_hls: false,
                 task: Task {
                     id: 7001,
                     name: "paused.bin".into(),
@@ -2077,6 +2280,9 @@ mod tests {
         {
             let mut st = lock(&manager.inner.state);
             st.tasks.insert(7002, TaskRecord::from_stored(StoredTask {
+            audio_url: String::new(),
+            audio_headers: Vec::new(),
+            force_hls: false,
                 task: Task {
                     id: 7002,
                     name: "bad-target".into(),
@@ -2402,6 +2608,9 @@ mod tests {
         let tasks_path = dir.join("tasks.json");
         // 直接落一条 paused 任务（模拟上次退出时被标记为中断的任务）
         let stored = StoredTask {
+            audio_url: String::new(),
+            audio_headers: Vec::new(),
+            force_hls: false,
             task: Task {
                 id: 1,
                 name: "f.bin".to_string(),

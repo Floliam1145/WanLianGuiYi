@@ -401,8 +401,14 @@ async fn video_download(
     save_dir: String,
     engine: String,
     threads: u32,
+    audio_url: Option<String>,
+    audio_headers: Option<Vec<(String, String)>>,
+    kind: Option<String>,
 ) -> Result<u64, String> {
-    mgr.add(url, file_name, headers, save_dir, engine, threads)
+    let audio_url = audio_url.filter(|s| !s.trim().is_empty());
+    let audio_headers = audio_headers.unwrap_or_default();
+    let force_hls = kind.as_deref().map(|k| k.eq_ignore_ascii_case("hls")).unwrap_or(false);
+    mgr.add_with_options(url, file_name, headers, save_dir, engine, threads, audio_url, audio_headers, force_hls)
         .await
         .map_err(|e| e.to_string())
 }

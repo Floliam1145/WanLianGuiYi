@@ -361,18 +361,22 @@ async fn build_from_explore(
     let mut images = Vec::new();
     let mut cover = String::new();
 
-    if let Some((video_url, quality)) = pick_video(note) {
-        // 参考实现用首图当视频封面；封面只是展示用，不逐张探测可用性
+    let picked = pick_videos(note);
+    if !picked.is_empty() {
         cover = raw_images
             .first()
             .map(|raw| watermark_free_or_raw(raw))
             .unwrap_or_default();
-        streams.push(VideoStream {
-            label: quality.to_string(),
-            kind: stream_kind(&video_url).to_string(),
-            url: secure_url(&video_url),
-            headers: media_headers.clone(),
-        });
+        for (label, video_url) in picked {
+            streams.push(VideoStream {
+                audio_url: String::new(),
+                audio_headers: Vec::new(),
+                label,
+                kind: stream_kind(&video_url).to_string(),
+                url: secure_url(&video_url),
+                headers: media_headers.clone(),
+            });
+        }
     } else if is_video_note(note) {
         // 是视频笔记却没取到直链：明确报错，不要退回封面图（比报错更误导用户）
         return Err(XhsError::unknown(
@@ -431,7 +435,8 @@ async fn build_from_discovery(
     let mut images = Vec::new();
     let mut cover = String::new();
 
-    if let Some((video_url, quality)) = pick_video(note) {
+    let picked = pick_videos(note);
+    if !picked.is_empty() {
         let cover_source = if preload_images.is_empty() {
             raw_note_images.first()
         } else {
@@ -440,12 +445,16 @@ async fn build_from_discovery(
         cover = cover_source
             .map(|raw| watermark_free_or_raw(raw))
             .unwrap_or_default();
-        streams.push(VideoStream {
-            label: quality.to_string(),
-            kind: stream_kind(&video_url).to_string(),
-            url: secure_url(&video_url),
-            headers: media_headers.clone(),
-        });
+        for (label, video_url) in picked {
+            streams.push(VideoStream {
+                audio_url: String::new(),
+                audio_headers: Vec::new(),
+                label,
+                kind: stream_kind(&video_url).to_string(),
+                url: secure_url(&video_url),
+                headers: media_headers.clone(),
+            });
+        }
     } else if is_video_note(note) {
         // 与 explore 路径保持一致的防护（Kotlin discovery 分支原本没有这一判断）
         return Err(XhsError::unknown(
@@ -482,29 +491,73 @@ fn is_video_note(note: &Value) -> bool {
 }
 
 /// 取视频直链：`video.media.stream` 按 h265 → h264 → av1 → h266 取第一条 masterUrl。
-fn pick_video(note: &Value) -> Option<(String, &'static str)> {
+/// 在**同一个编码组**内（优先无水印 h265，与 `pick_video` 同一优先级）列出所有可用分辨率档位。
+///
+/// 绝不跨编码组把带水印的 h264 拉进来冒充画质，也不展开 `backupUrls`（同档 CDN 备用线路）；
+/// 若该组只有 1 个有效元素则只返回 1 档。label 优先取真实分辨率（短边 P 数），返回 `(label, url)` 按分辨率降序。
+fn pick_videos(note: &Value) -> Vec<(String, String)> {
     let stream = get_obj(note, "video")
         .and_then(|video| get_obj(video, "media"))
-        .and_then(|media| get_obj(media, "stream"))?;
-    for (key, quality) in STREAM_ORDER {
-        let Some(first) = stream
-            .get(key)
-            .and_then(|value| value.as_array())
-            .and_then(|array| array.first())
-        else {
+        .and_then(|media| get_obj(media, "stream"));
+    let Some(stream) = stream else { return Vec::new() };
+
+    for (key, codec_label) in STREAM_ORDER {
+        let Some(arr) = stream.get(key).and_then(Value::as_array) else { continue };
+        let mut items: Vec<(u32, String, String)> = Vec::new(); // (short_side_px, label, url)
+        let mut seen_urls = std::collections::HashSet::new();
+        for item in arr {
+            let raw = {
+                let m = as_str(item, "masterUrl");
+                if m.trim().is_empty() { as_str(item, "master_url") } else { m }
+            };
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let url = secure_url(raw);
+            if !seen_urls.insert(url.clone()) {
+                continue;
+            }
+            let w = item.get("width").and_then(Value::as_u64).or_else(|| item.get("videoWidth").and_then(Value::as_u64)).unwrap_or(0);
+            let h = item.get("height").and_then(Value::as_u64).or_else(|| item.get("videoHeight").and_then(Value::as_u64)).unwrap_or(0);
+            let short_px = (if w > 0 && h > 0 { w.min(h) } else { w.max(h) }) as u32;
+            let res_text = {
+                let r = as_str(item, "resolution");
+                if r.is_empty() { as_str(item, "qualityType") } else { r }
+            };
+            let label = if short_px > 0 {
+                format!("{}P", short_px)
+            } else {
+                let digits: String = res_text.chars().filter(|c| c.is_ascii_digit()).collect();
+                if digits.len() >= 3 && digits.len() <= 4 {
+                    format!("{}P", digits)
+                } else {
+                    let lower_url = raw.to_ascii_lowercase();
+                    ["2160", "1440", "1080", "720", "540", "480", "360"]
+                        .iter()
+                        .find(|num| lower_url.contains(&format!("{num}p")))
+                        .map(|num| format!("{num}P"))
+                        .unwrap_or_default()
+                }
+            };
+            let label = if label.is_empty() { codec_label.to_string() } else { label };
+            items.push((short_px, label, url));
+        }
+        if items.is_empty() {
             continue;
-        };
-        // 字段名历史上出现过两种写法，都认
-        let mut url = as_str(first, "masterUrl");
-        if url.is_empty() {
-            url = as_str(first, "master_url");
         }
-        if !url.trim().is_empty() {
-            return Some((url, quality));
-        }
+        // 按短边像素降序（>0 的排前面），同 label 去重保留首个
+        items.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut seen_labels = std::collections::HashSet::new();
+        return items
+            .into_iter()
+            .filter(|(_, label, _)| seen_labels.insert(label.clone()))
+            .map(|(_, label, url)| (label, url))
+            .collect();
     }
-    None
+    Vec::new()
 }
+
 
 /// 图集里一张图的**原始**地址（两个形态字段名不同：explore 是 `urlDefault`、discovery 是 `url`）。
 fn raw_image_url_of(item: &Value) -> String {
@@ -783,6 +836,41 @@ fn stream_kind(url: &str) -> &'static str {
 // ---------------------------------------------------------------------------
 // 单测（纯 URL / 字段解析，不联网）
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod xhs_quality_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn xhs_expands_within_same_codec_group_without_mixing_watermarked() {
+        let note = json!({
+            "video": { "media": { "stream": {
+                "h265": [
+                    { "masterUrl": "https://cdn/h265_540.mp4", "width": 540, "height": 960 },
+                    { "masterUrl": "https://cdn/h265_1080.mp4", "width": 1080, "height": 1920, "backupUrls": ["https://cdn/backup.mp4"] },
+                    { "masterUrl": "https://cdn/h265_720.mp4", "width": 720, "height": 1280 }
+                ],
+                "h264": [
+                    { "masterUrl": "https://cdn/h264_watermark.mp4", "width": 1920, "height": 1080 }
+                ]
+            } } }
+        });
+        let out = pick_videos(&note);
+        let labels: Vec<&str> = out.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(labels, vec!["1080P", "720P", "540P"], "只在 h265 组内按短边降序展开多档");
+        assert!(out.iter().all(|(_, u)| !u.contains("watermark") && !u.contains("backup")), "不跨组拉带水印 h264，也不展开 backupUrls");
+
+        // h265 只有一档时不拉 h264 凑数
+        let single = json!({ "video": { "media": { "stream": {
+            "h265": [{ "masterUrl": "https://cdn/only.mp4", "width": 1080, "height": 1920 }],
+            "h264": [{ "masterUrl": "https://cdn/wm.mp4", "width": 1920, "height": 1080 }]
+        } } } });
+        let one = pick_videos(&single);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].0, "1080P");
+    }
+}
 
 #[cfg(test)]
 mod tests {

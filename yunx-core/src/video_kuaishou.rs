@@ -279,6 +279,8 @@ fn build_info(photo: &Value, headers: &[(String, String)]) -> Result<VideoInfo> 
     if let Some(url) = video_url {
         // 快手给的是 mp4 单文件直链（Kotlin 版注释亦如此）；保险起见仍按后缀判断 hls
         streams.push(VideoStream {
+        audio_url: String::new(),
+        audio_headers: Vec::new(),
             label: "原画".to_string(),
             kind: stream_kind(&url),
             url,
