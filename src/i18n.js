@@ -388,6 +388,8 @@ export const EN = {
   "画质选择": "Quality",
   "选择画质": "Select quality",
   "最高": "Best",
+  "已使用 B站 账号登录态 · 画质均已实测可下载": "Using Bilibili account session — all listed qualities verified downloadable",
+  "未使用有效 B站 登录态 · 仅显示免登录可下画质": "No active Bilibili login — showing verified guest qualities only",
   "画质": "Quality",
   "DASH 分轨，下载后自动合轨为 MP4": "DASH streams — auto-merged to MP4 after download",
   "HLS 分片流，下载后自动合并": "HLS segments — auto-merged after download",

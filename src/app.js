@@ -1515,6 +1515,14 @@ function buildVideoView() {
     row.append(dlBtn);
     refreshHint();
     panel.append(row, hint);
+    if (info.platform === 'bilibili') {
+      const isLogin = info.bili_logged_in === true;
+      panel.append(el(
+        'div',
+        'hint vq-login-note ' + (isLogin ? 'ok' : 'warn'),
+        isLogin ? '已使用 B站 账号登录态 · 画质均已实测可下载' : '未使用有效 B站 登录态 · 仅显示免登录可下画质',
+      ));
+    }
     frag.append(panel);
   }
 

@@ -383,7 +383,18 @@ async fn video_parse(
     let info = yunx_core::video::parse(&url, &cookie)
         .await
         .map_err(|e| e.to_string())?;
-    serde_json::to_value(info).map_err(|e| e.to_string())
+    let is_bili = matches!(
+        yunx_core::video::detect(&url),
+        Some(yunx_core::video::VideoPlatform::Bilibili)
+    ) || info.platform == "bilibili";
+    let mut val = serde_json::to_value(info).map_err(|e| e.to_string())?;
+    if is_bili {
+        let logged_in = yunx_core::video_bilibili::login_state(&cookie).await;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("bili_logged_in".to_string(), serde_json::Value::Bool(logged_in));
+        }
+    }
+    Ok(val)
 }
 
 #[tauri::command]
@@ -394,10 +405,11 @@ fn video_kind(url: String) -> Option<String> {
 /// 视频流下载：m3u8 自动走 HLS，其余走分片；统一进任务队列。
 #[tauri::command]
 async fn video_download(
+    accounts: tauri::State<'_, Arc<yunx_core::accounts::AccountStore>>,
     mgr: tauri::State<'_, yunx_core::tasks::TaskManager>,
     url: String,
     file_name: String,
-    headers: Vec<(String, String)>,
+    mut headers: Vec<(String, String)>,
     save_dir: String,
     engine: String,
     threads: u32,
@@ -406,7 +418,32 @@ async fn video_download(
     kind: Option<String>,
 ) -> Result<u64, String> {
     let audio_url = audio_url.filter(|s| !s.trim().is_empty());
-    let audio_headers = audio_headers.unwrap_or_default();
+    let mut audio_headers = audio_headers.unwrap_or_default();
+    // B站 媒体请求兜底：缺 Referer 补 bilibili.com，缺 Cookie 补当前 B站 账号登录 Cookie，防止漏带登录态导致 403/低清
+    let is_bili_req = url.contains("bilivideo.com")
+        || url.contains("bilibili.com")
+        || headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("referer") && v.contains("bilibili.com"));
+    if is_bili_req {
+        let acct_ck = accounts.to_cookie("bilibili");
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("referer")) {
+            headers.push(("Referer".to_string(), "https://www.bilibili.com/".to_string()));
+        }
+        if !headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("cookie") && !v.trim().is_empty())
+            && !acct_ck.trim().is_empty()
+        {
+            headers.push(("Cookie".to_string(), acct_ck.clone()));
+        }
+        if audio_url.is_some() {
+            if !audio_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("referer")) {
+                audio_headers.push(("Referer".to_string(), "https://www.bilibili.com/".to_string()));
+            }
+            if !audio_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("cookie") && !v.trim().is_empty())
+                && !acct_ck.trim().is_empty()
+            {
+                audio_headers.push(("Cookie".to_string(), acct_ck));
+            }
+        }
+    }
     let force_hls = kind.as_deref().map(|k| k.eq_ignore_ascii_case("hls")).unwrap_or(false);
     mgr.add_with_options(url, file_name, headers, save_dir, engine, threads, audio_url, audio_headers, force_hls)
         .await
