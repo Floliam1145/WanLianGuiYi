@@ -28,11 +28,12 @@
 |---|---|---|
 | `task_list` | — | `Task[]` |
 | `task_add` | `url, fileName, headers, saveDir, engine, threads` | `taskId`（number/string） |
-| `task_pause` | `id` | — |
-| `task_resume` | `id` | — |
-| `task_cancel` | `id` | — |
-| `task_remove` | `id, deleteLocal` | — |
-| `task_retry` | `id` | — |
+| `task_pause` | `id` | `()`（状态不匹配返回 Err，不假报成功） |
+| `task_resume` | `id` | `()`（当前内置下载器从 0 重下；状态不匹配返回 Err） |
+| `task_cancel` | `id` | `()`（状态不匹配返回 Err） |
+| `task_remove` | `id, deleteLocal` | `bool`（是否实际删了本地文件）；仅 `done` 任务的最终文件可删，删失败返回 Err 且保留任务记录 |
+| `task_retry` | `id` | `()`（`error`/`canceled` 可重试；状态不匹配返回 Err） |
+| `task_open_location` | `id` | `()` / Err（按注册表配置的默认文件管理器打开：系统 explorer 用 `/select` 选中文件；第三方如 Arke 按注册表命令模板打开所在目录；不回退写死 explorer） |
 
 `Task`：`{id, name, url, engine, status: queued|running|paused|done|error|canceled, total, downloaded, speed, save_path, error, created_at}`
 
@@ -81,8 +82,8 @@
 
 | command | 参数 | 返回 |
 |---|---|---|
-| `settings_get` | — | `{theme_color, bg_color, engine, threads, save_dir, mirror_prefix}` |
-| `settings_set` | `key, value` | — |
+| `settings_get` | — | 完整 Settings 字段（另附只读 `effective_save_dir` 展示默认下载目录） |
+| `settings_set` | `key, value` | `Settings` / Err（写盘失败返回错误） |
 
 ## 更新
 

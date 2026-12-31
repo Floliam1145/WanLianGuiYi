@@ -25,6 +25,7 @@ pub mod pan_uc;
 pub mod provision;
 pub mod quark;
 pub mod settings;
+pub mod shellopen;
 pub mod tasks;
 pub mod pan_xunlei;
 pub mod update;

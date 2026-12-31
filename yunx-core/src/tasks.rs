@@ -358,28 +358,35 @@ impl TaskManager {
     }
 
     /// 暂停：中断网络请求，状态 running/queued → paused；保留已下载量（对齐 Kotlin pause）。
-    pub fn pause(&self, id: u64) {
-        if self.transition(id, Action::Pause, true) {
+    /// 返回是否发生了状态转换（状态不匹配返回 false，供命令层反馈而非假报成功）。
+    pub fn pause(&self, id: u64) -> bool {
+        let changed = self.transition(id, Action::Pause, true);
+        if changed {
             self.pump();
         }
+        changed
     }
 
-    /// 继续（恢复）：paused/error/canceled → queued，由调度器按并发上限重新启动。
-    pub fn resume(&self, id: u64) {
-        if self.transition(id, Action::Resume, false) {
+    /// 继续（恢复）：paused/error/canceled → queued，由调度器按并发上限重新启动（当前内置下载器从 0 重下）。
+    pub fn resume(&self, id: u64) -> bool {
+        let changed = self.transition(id, Action::Resume, false);
+        if changed {
             self.pump();
         }
+        changed
     }
 
     /// 取消：中断下载，状态改为 canceled；稍后清理本次的临时分片目录（取消后不再续传，残留只会占盘）。
-    pub fn cancel(&self, id: u64) {
+    pub fn cancel(&self, id: u64) -> bool {
         // 记下取消时的运行序号：稍后清理前必须确认任务仍是「同一 run 的 canceled」——
         // 取消后立刻重试/继续会复用同 id 的 staging 目录，不能让旧清理线程误删新 run 的分片。
         let cancel_seq = {
             let st = lock(&self.inner.state);
             st.tasks.get(&id).map(|r| r.run_seq)
         };
+        let mut changed = false;
         if self.transition(id, Action::Cancel, true) {
+            changed = true;
             let staging = {
                 let st = lock(&self.inner.state);
                 st.tasks
@@ -404,12 +411,40 @@ impl TaskManager {
             }
             self.pump();
         }
+        changed
     }
 
-    /// 删除任务：中断下载 + 清临时分片目录 +（可选）删除已保存的本地文件。
+    /// 删除任务：清临时分片目录 +（可选）删除已完成任务的本地文件 + 移除任务记录。
+    ///
+    /// 安全与可靠性约束：
+    /// - 本地文件**先删、删成功后再移除任务记录**：文件被占用/权限不足删失败时返回 Err 并保留任务记录，
+    ///   方便用户处理占用后重试，不会「记录没了但文件残留在磁盘上无人知」。
+    /// - 仅允许删除 `status == done` 任务的最终文件 `save_path`（非 done 即使有残留路径也绝不删，防止误删用户已有文件）；
+    ///   使用 `remove_file` 只删普通文件，永不递归删目录；文件已不存在（NotFound）视为成功（不重复计为已删）。
+    /// - 返回 `Ok(true)` 表示实际删除了本地文件，`Ok(false)` 表示只移除了任务记录（或任务本就不存在，幂等成功）。
     ///
     /// 注意：不会触发 `task-updated` 回调（任务已不存在）；前端应重新 `task_list`。
-    pub fn remove(&self, id: u64, delete_local: bool) {
+    pub fn remove(&self, id: u64, delete_local: bool) -> Result<bool> {
+        let snapshot = {
+            let st = lock(&self.inner.state);
+            st.tasks.get(&id).map(|r| r.data.clone())
+        };
+        let Some(snapshot) = snapshot else {
+            return Ok(false);
+        };
+        let mut deleted_local = false;
+        if delete_local
+            && snapshot.task.status == STATUS_DONE
+            && !snapshot.task.save_path.trim().is_empty()
+        {
+            match std::fs::remove_file(&snapshot.task.save_path) {
+                Ok(()) => deleted_local = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => bail!(
+                    "本地文件删除失败（可能被其它程序占用或权限不足）：{e}"
+                ),
+            }
+        }
         let removed = {
             let mut st = lock(&self.inner.state);
             if let Some(slot) = st.runs.remove(&id) {
@@ -422,28 +457,56 @@ impl TaskManager {
             removed
         };
         if let Some(data) = removed {
-            // 内置下载的临时分片目录（`.yunx_rs_<id>.tmp`）
             cleanup_staging(&data);
-            // 已完成保存的文件按需删除
-            if delete_local && !data.task.save_path.is_empty() {
-                match std::fs::remove_file(&data.task.save_path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => eprintln!(
-                        "[tasks] 删除本地文件失败 {}：{e}",
-                        data.task.save_path
-                    ),
-                }
-            }
         }
         self.pump();
+        Ok(deleted_local)
+    }
+
+    /// 「打开所在位置」目标解析：返回 `(目录或文件路径, 是否以选中文件方式打开)`。
+    ///
+    /// - `save_path` 文件存在 → 打开所在文件夹并选中该文件 `(file, true)`；
+    /// - 文件已被移走/删除，但父目录仍在 → 打开父目录 `(parent, false)`；
+    /// - 未完成或无最终路径 → 回退任务保存目录 `save_dir`（存在时）；
+    /// - 均不存在 → Err 友好提示，不打开资源管理器默认目录糊弄用户。
+    pub fn open_location_target(&self, id: u64) -> std::result::Result<(PathBuf, bool), String> {
+        let found = {
+            let st = lock(&self.inner.state);
+            st.tasks
+                .get(&id)
+                .map(|r| (r.data.task.save_path.clone(), r.data.save_dir.clone()))
+        };
+        let Some((save_path, save_dir)) = found else {
+            return Err("任务不存在或已被删除".to_string());
+        };
+        if !save_path.trim().is_empty() {
+            let p = PathBuf::from(save_path.trim());
+            if p.is_file() {
+                return Ok((p, true));
+            }
+            if p.is_dir() {
+                return Ok((p, false));
+            }
+            if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+                return Ok((parent.to_path_buf(), false));
+            }
+        }
+        if !save_dir.trim().is_empty() {
+            let d = PathBuf::from(save_dir.trim());
+            if d.is_dir() {
+                return Ok((d, false));
+            }
+        }
+        Err("文件及所在文件夹均不存在（可能已被移动或删除）".to_string())
     }
 
     /// 重试：error/canceled → queued（进度归零，重新下载），对齐契约 `task_retry`。
-    pub fn retry(&self, id: u64) {
-        if self.transition(id, Action::Retry, false) {
+    pub fn retry(&self, id: u64) -> bool {
+        let changed = self.transition(id, Action::Retry, false);
+        if changed {
             self.pump();
         }
+        changed
     }
 
     /// 注册进度回调（每个任务状态变化时立即回调，下载中每 ≥500ms 回调一次）。
@@ -1860,6 +1923,132 @@ mod tests {
 
     /// HLS URL 识别（.m3u8/.m3u，大小写不敏感）与 URL 去 query 的文件名推导。
     #[test]
+    fn open_location_target_resolves_safe_paths() {
+        let dir = temp_dir("open-loc");
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let file_path = out_dir.join("测试 文件.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+
+        let manager = TaskManager::new_with_path(dir.join("tasks.json"));
+        let mut task = Task {
+            id: 9001,
+            name: "测试 文件.txt".to_string(),
+            status: STATUS_DONE.to_string(),
+            save_path: file_path.to_string_lossy().into_owned(),
+            ..Task::default()
+        };
+        {
+            let mut st = lock(&manager.inner.state);
+            st.tasks.insert(9001, TaskRecord::from_stored(StoredTask {
+                task: task.clone(),
+                save_dir: out_dir.to_string_lossy().into_owned(),
+                threads: 4,
+                headers: vec![],
+            }));
+        }
+        assert_eq!(
+            manager.open_location_target(9001).unwrap(),
+            (file_path.clone(), true)
+        );
+
+        // 文件被移走/删除但父目录还在 → 打开父目录
+        std::fs::remove_file(&file_path).unwrap();
+        assert_eq!(
+            manager.open_location_target(9001).unwrap(),
+            (out_dir.clone(), false)
+        );
+
+        // 未完成无 save_path → 回退保存目录
+        task.status = STATUS_PAUSED.to_string();
+        task.save_path.clear();
+        lock(&manager.inner.state).tasks.insert(9001, TaskRecord::from_stored(StoredTask {
+            task: task.clone(),
+            save_dir: out_dir.to_string_lossy().into_owned(),
+            threads: 4,
+            headers: vec![],
+        }));
+        assert_eq!(
+            manager.open_location_target(9001).unwrap(),
+            (out_dir.clone(), false)
+        );
+
+        // 目录也不存在 → Err
+        task.save_path = dir.join("no-such-dir").join("a.bin").to_string_lossy().into_owned();
+        lock(&manager.inner.state).tasks.get_mut(&9001).unwrap().data.task.save_path = task.save_path.clone();
+        lock(&manager.inner.state).tasks.get_mut(&9001).unwrap().data.save_dir = dir.join("no-such-dir").to_string_lossy().into_owned();
+        assert!(manager.open_location_target(9001).is_err());
+        assert_eq!(manager.open_location_target(99999).unwrap_err(), "任务不存在或已被删除");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_delete_local_safety_and_failure_keeps_record() {
+        let dir = temp_dir("remove-safe");
+        let manager = TaskManager::new_with_path(dir.join("tasks.json"));
+
+        // 1) 非 done 任务即使 save_path 非空，delete_local=true 也绝不删该文件
+        let keep_file = dir.join("user-existing.zip");
+        std::fs::write(&keep_file, b"keep me").unwrap();
+        {
+            let mut st = lock(&manager.inner.state);
+            st.tasks.insert(7001, TaskRecord::from_stored(StoredTask {
+                task: Task {
+                    id: 7001,
+                    name: "paused.bin".into(),
+                    status: STATUS_PAUSED.to_string(),
+                    save_path: keep_file.to_string_lossy().into_owned(),
+                    ..Task::default()
+                },
+                save_dir: dir.to_string_lossy().into_owned(),
+                threads: 4,
+                headers: vec![],
+            }));
+        }
+        assert!(!manager.remove(7001, true).unwrap());
+        assert!(keep_file.is_file(), "非 done 任务绝不能删除本地文件");
+        assert!(manager.list().is_empty());
+
+        // 2) done 任务 save_path 指向目录（remove_file 必失败）→ 返回 Err，任务记录保留、目录不被删
+        let protected_dir = dir.join("do-not-delete-dir");
+        std::fs::create_dir_all(&protected_dir).unwrap();
+        {
+            let mut st = lock(&manager.inner.state);
+            st.tasks.insert(7002, TaskRecord::from_stored(StoredTask {
+                task: Task {
+                    id: 7002,
+                    name: "bad-target".into(),
+                    status: STATUS_DONE.to_string(),
+                    save_path: protected_dir.to_string_lossy().into_owned(),
+                    ..Task::default()
+                },
+                save_dir: dir.to_string_lossy().into_owned(),
+                threads: 4,
+                headers: vec![],
+            }));
+        }
+        let err = manager.remove(7002, true).unwrap_err();
+        assert!(err.to_string().contains("本地文件删除失败"), "应返回明确原因：{err}");
+        assert!(protected_dir.is_dir(), "目录绝不能被删");
+        assert_eq!(manager.list().len(), 1, "删本地文件失败时任务记录必须保留");
+
+        // 3) 目标文件已被外部删除（NotFound）→ delete_local=true 幂等成功且移除记录，返回 false
+        lock(&manager.inner.state).tasks.get_mut(&7002).unwrap().data.task.save_path =
+            dir.join("already-gone.bin").to_string_lossy().into_owned();
+        assert!(!manager.remove(7002, true).unwrap());
+        assert!(manager.list().is_empty());
+        assert!(!manager.remove(7002, true).unwrap(), "重复删除不存在的任务幂等成功");
+
+        // 4) pause/resume/cancel/retry 对不存在任务返回 false
+        assert!(!manager.pause(99999));
+        assert!(!manager.resume(99999));
+        assert!(!manager.cancel(99999));
+        assert!(!manager.retry(99999));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn hls_url_detection() {
         assert!(is_hls_url("https://a.com/x/index.m3u8?t=1"));
         assert!(is_hls_url("https://a.com/x/PLAY.M3U"));
@@ -1969,10 +2158,10 @@ mod tests {
             .unwrap()
             .save_path
             .clone();
-        manager.remove(ids[0], false);
+        assert!(!manager.remove(ids[0], false).unwrap());
         assert_eq!(manager.list().len(), 3);
         assert!(Path::new(&saved0).is_file(), "delete_local=false 不应删文件");
-        manager.remove(ids[1], true);
+        assert!(manager.remove(ids[1], true).unwrap());
         let saved1 = settled
             .iter()
             .find(|t| t.id == ids[1])

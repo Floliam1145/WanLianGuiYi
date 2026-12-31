@@ -76,7 +76,7 @@ const STATUS_BADGE = {
   canceled: 'is-canceled',
 };
 
-const ACTIVE_STATUSES = new Set(['queued', 'running', 'paused']);
+const ACTIVE_STATUSES = new Set(['queued', 'running', 'paused']); // 未完成分组（含暂停，方便继续操作）
 
 /** 线性图标（24×24，统一 stroke=currentColor） */
 const ICON_PATHS = {
@@ -145,6 +145,15 @@ function errorText(err) {
     }
   }
   return localizeMessage(raw);
+}
+
+/** 仅在中文原文变化时写文本节点（用 dataset.zh 记忆原文，避免 i18n 翻成英文后被下次轮询反复重写 DOM） */
+function setText(node, str) {
+  if (!node) return;
+  const next = String(str === undefined || str === null ? '' : str);
+  if (node.dataset && node.dataset.zh === next) return;
+  if (node.dataset) node.dataset.zh = next;
+  if (node.textContent !== next) node.textContent = next;
 }
 
 function num(value, fallback = 0) {
@@ -255,6 +264,7 @@ function readableOn(hex) {
 /** 覆盖在主题之上的动态变量（applyTheme 时先清空再按设置写入） */
 const DYNAMIC_THEME_VARS = [
   '--primary',
+  '--primary-text',
   '--primary-hover',
   '--on-primary',
   '--primary-container',
@@ -325,6 +335,16 @@ function applyTheme() {
     style.setProperty('--on-secondary-container', dark ? mixHex(primary, '#ffffff', 0.72) : mixHex(primary, '#000000', 0.6));
     style.setProperty('--hover', dark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(0, 0, 0, 0.06)');
   }
+
+  // 文字型主色（btn-ghost / chip-primary / 徽标等）：深色下用高亮度紫，避免 #6750A4 深底对比度仅 ~2.5:1 像禁用
+  const basePrimary = style.getPropertyValue('--primary').trim() || '#6750A4';
+  if (dark) {
+    let pt = basePrimary.toLowerCase() === DEFAULT_ACCENT ? '#d0bcff' : mixHex(basePrimary, '#ffffff', 0.55);
+    if (luminance(pt) < 0.48) pt = mixHex(pt, '#ffffff', 0.28);
+    style.setProperty('--primary-text', pt);
+  } else {
+    style.setProperty('--primary-text', basePrimary);
+  }
 }
 
 /* ------------------------------ 2. Tauri 桥 ------------------------------ */
@@ -334,7 +354,9 @@ async function invoke(command, args) {
   try {
     return await TAURI.core.invoke(command, args);
   } catch (err) {
-    throw new Error(errorText(err));
+    const e = new Error(errorText(err));
+    e.raw = typeof err === 'string' ? err : String((err && err.message) || err || '');
+    throw e;
   }
 }
 
@@ -458,7 +480,7 @@ function currentThreads() {
   // 三个引擎各自独立的线程数设置
   const engine = String(setting('engine', 'builtin') || 'builtin');
   const key = engine === 'aria2' ? 'threads_aria2' : engine === 'gopeed' ? 'threads_gopeed' : 'threads_builtin';
-  const limit = engine === 'aria2' ? 16 : 16384;
+  const limit = engine === 'aria2' ? 16 : engine === 'gopeed' ? 256 : 16384;
   const value = Math.round(num(setting(key, engine === 'builtin' ? 8 : 16), 16));
   return Math.min(limit, Math.max(1, value || 8));
 }
@@ -515,6 +537,9 @@ function appendDialogBody(host, body) {
  */
 function dialog(options = {}) {
   return new Promise((resolve) => {
+    const root = document.getElementById('dialog-root') || document.body;
+    root.classList.remove('dialog-leaving');
+    // 先关闭旧实例（旧实例会立即自删 overlay 并移除 keydown 监听），再清掉正在淡出的残留层
     if (typeof activeDialogClose === 'function') {
       try {
         activeDialogClose();
@@ -522,9 +547,7 @@ function dialog(options = {}) {
         /* 忽略旧对话框关闭异常 */
       }
     }
-
-    const root = document.getElementById('dialog-root');
-    root.replaceChildren();
+    Array.from(root.querySelectorAll('.dialog-leaving')).forEach((node) => node.remove());
     root.classList.add('open');
 
     let settled = false;
@@ -532,6 +555,7 @@ function dialog(options = {}) {
     const box = el('div', 'dialog');
     box.setAttribute('role', 'dialog');
     box.setAttribute('aria-modal', 'true');
+    box.setAttribute('tabindex', '-1');
 
     if (options.title) box.append(el('div', 'dialog-title', options.title));
 
@@ -551,18 +575,22 @@ function dialog(options = {}) {
 
     const actions = el('div', 'dialog-actions');
 
-    const finish = (value) => {
+    const finish = (value, immediate = false) => {
       if (settled) return;
       settled = true;
       document.removeEventListener('keydown', onKey, true);
-      activeDialogClose = null;
-      // 退出动画后再清理（淡出 + 轻微下沉）
-      root.classList.add('dialog-leaving');
-      window.setTimeout(() => {
-        root.classList.remove('open', 'dialog-leaving');
-        root.replaceChildren();
-      }, 180);
+      if (activeDialogClose === cancel) activeDialogClose = null;
       resolve(value);
+      // 只清理本实例的 overlay，绝不动共享 root 的 replaceChildren（避免抹掉刚打开的新对话框）
+      if (immediate) {
+        overlay.remove();
+      } else {
+        overlay.classList.add('dialog-leaving');
+        window.setTimeout(() => {
+          overlay.remove();
+          if (!root.children.length && root.id === 'dialog-root') root.classList.remove('open');
+        }, 180);
+      }
     };
 
     const cancel = () => finish(inputEl ? null : false);
@@ -572,7 +600,8 @@ function dialog(options = {}) {
     }
 
     const confirmBtn = button(options.confirmText || '确定', 'btn' + (options.danger ? ' btn-danger' : ''));
-    confirmBtn.addEventListener('click', async () => {
+    const triggerConfirm = async () => {
+      if (settled || confirmBtn.disabled) return;
       const value = inputEl ? inputEl.value.trim() : true;
       if (inputEl && options.input && options.input.required !== false && !value) {
         toast('请输入内容', 'error');
@@ -584,10 +613,11 @@ function dialog(options = {}) {
         if (typeof options.onConfirm === 'function') await options.onConfirm(value);
         finish(inputEl ? value : true);
       } catch (err) {
-        toast('操作失败：' + errorText(err), 'error');
+        toast('操作失败：' + errorText(err), 'error', 4200);
         confirmBtn.disabled = false;
       }
-    });
+    };
+    confirmBtn.addEventListener('click', triggerConfirm);
     actions.append(confirmBtn);
     box.append(actions);
 
@@ -595,13 +625,34 @@ function dialog(options = {}) {
     root.append(overlay);
 
     const onKey = (event) => {
+      if (settled) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
         cancel();
-      } else if (event.key === 'Enter' && inputEl && event.target === inputEl) {
+        return;
+      }
+      if (event.key === 'Tab') {
+        const items = $$('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])', box);
+        if (!items.length) return;
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (event.shiftKey && (document.activeElement === first || !box.contains(document.activeElement))) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && (document.activeElement === last || !box.contains(document.activeElement))) {
+          event.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+      if (event.key === 'Enter') {
+        const target = event.target;
+        if (target && target.closest && target.closest('.dialog') === box && target.tagName === 'BUTTON') return; // 原生按钮 click 处理
+        if (target && target.tagName === 'TEXTAREA') return; // 多行输入保留换行
+        // 焦点在输入框、正文或弹窗内空白处按 Enter 都确认（按钮由原生 click 处理，多行文本保留换行）
         event.preventDefault();
-        confirmBtn.click();
+        triggerConfirm();
       }
     };
     document.addEventListener('keydown', onKey, true);
@@ -705,6 +756,8 @@ const router = {
   /** 返回上一页（无历史时回 fallback） */
   back(fallback = 'resolve') {
     const previous = router._history.pop();
+    // 返回不应把当前页再次 push 回历史栈
+    router._current = '';
     return router.go(previous || fallback);
   },
 };
@@ -834,7 +887,7 @@ async function initGlobalEvents() {
     if (document.hidden) return;
     if (!downloadState.host || !downloadState.host.isConnected) return;
     if (downloadState.loading) return;
-    if (!downloadState.tasks.some((task) => ACTIVE_STATUSES.has(taskStatus(task)))) return;
+    if (!downloadState.tasks.some((task) => ACTIVE_LIST_STATUSES.has(taskStatus(task)))) return;
     loadTasks(false);
   }, 3000);
 }
@@ -896,9 +949,17 @@ function currentDirFid() {
   return stack.length ? String(stack[stack.length - 1].fid) : '0';
 }
 
-/** 当前分享链接（输入框里整段文案中提取的 URL） */
+/** 当前分享链接（提取 URL；夸克/UC 文案里带「提取码：xxxx」时自动拼 pwd 参数，夸克 parse_share_url 原生识别） */
 function currentShareUrl() {
-  return extractUrl(resolveState.link);
+  const url = extractUrl(resolveState.link);
+  if (!url || !/(pan\.quark\.cn|drive\.uc\.cn)/i.test(url)) return url;
+  const hashIdx = url.indexOf('#');
+  const base = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const hash = hashIdx >= 0 ? url.slice(hashIdx) : '';
+  if (/[?&](pwd|passcode)=/i.test(base)) return url;
+  const m = String(resolveState.link || '').match(/(?:提取码|访问码|提取密码)\s*[:：]?\s*([A-Za-z0-9]{4,8})(?![A-Za-z0-9])/);
+  if (!m) return url;
+  return base + (base.includes('?') ? '&' : '?') + 'pwd=' + encodeURIComponent(m[1]) + hash;
 }
 
 function renderResolve(host) {
@@ -919,7 +980,7 @@ function buildResolve(host) {
   if (resolveState.mode === 'browse') {
     host.append(buildBrowseView());
     // 重新挂载列表后，把仍在进行/刚完成的下载进度补画到对应行
-    dlJobs.forEach((_job, fileName) => paintJob(fileName));
+    dlJobs.forEach((_job, key) => paintJob(key));
   } else if (resolveState.mode === 'github') {
     host.append(buildGithubView());
   } else if (resolveState.mode === 'video') {
@@ -958,6 +1019,8 @@ function buildResolveInput() {
   });
   textarea.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      const dr = document.getElementById('dialog-root');
+      if (dr && dr.classList.contains('open')) return; // 对话框打开时不穿透触发解析
       event.preventDefault();
       doParse();
     }
@@ -990,6 +1053,7 @@ function buildResolveInput() {
     resolveState.link = '';
     resolveState.kind = '';
     resolveState.githubHint = false;
+    resolveState.videoHint = false;
     resolveState.kindUrl = '';
     textarea.value = '';
     updateKindUi();
@@ -1010,7 +1074,15 @@ function buildResolveInput() {
   }
   card.append(parseBtn);
 
-  if (resolveState.error) card.append(el('div', 'err', resolveState.error));
+  if (resolveState.error) {
+    card.append(el('div', 'err', resolveState.error));
+    const hintText = /提取码|提取密码|访问码|passcode|pwd/i.test(resolveState.error)
+      ? '提示：该分享可能需要提取码，请把带「提取码：xxxx」的完整分享文案一起粘贴到上方输入框。'
+      : /cookie|登录|登录态|401|403|31001/i.test(resolveState.error)
+        ? '提示：网盘登录态可能已失效，请到左侧「账号」页重新登录该网盘后再试。'
+        : '提示：请检查链接是否完整有效；若该网盘需要登录，请到「账号」页登录后再解析。';
+    card.append(el('div', 'hint', hintText));
+  }
 
   // 首次渲染后同步徽标 / Cookie 提示（元素已在 DOM 中）
   window.requestAnimationFrame(() => {
@@ -1025,7 +1097,7 @@ function buildResolveTips() {
   const tips = el('div', 'hint');
   tips.innerHTML =
     '支持：夸克 / UC / 百度 / 迅雷 / 139 / 123 / 115 / 蓝奏云 / 光鸭云盘，以及 GitHub 文件直链、B站 / AcFun / 抖音 / 快手 / 微博 / 小红书 / Pixiv 视频与图集、普通 http(s) 直链。<br />' +
-    '提示：解析失败多半是 Cookie 失效，重新登录网盘复制 Cookie 再试；Ctrl + Enter 可直接解析。';
+    '提示：粘贴带「提取码」的完整分享文案会自动识别提取码；登录态失效请到「账号」页重新登录；Ctrl + Enter 可直接解析。';
   return tips;
 }
 
@@ -1040,6 +1112,7 @@ async function detectKindNow() {
   const url = currentShareUrl();
   if (!url) {
     resolveState.kind = '';
+    resolveState.videoHint = false;
     resolveState.githubHint = false;
     resolveState.directHint = false;
     resolveState.kindUrl = '';
@@ -1056,8 +1129,14 @@ async function detectKindNow() {
     const kind = await invoke('pan_kind', { shareUrl: url });
     if (requestedUrl !== resolveState.kindUrl) return; // 输入已变，丢弃旧结果
     resolveState.kind = kind ? String(kind) : '';
-    resolveState.githubHint = !kind && /github\.com|raw\.githubusercontent\.com/i.test(url);
-    resolveState.directHint = !kind && !resolveState.githubHint && /^https?:\/\//i.test(url);
+    let videoDetected = null;
+    if (!kind) {
+      try { videoDetected = await invoke('video_kind', { url }); } catch (_) { videoDetected = null; }
+      if (requestedUrl !== resolveState.kindUrl) return;
+    }
+    resolveState.videoHint = !kind && !!videoDetected;
+    resolveState.githubHint = !kind && !resolveState.videoHint && /github\.com|raw\.githubusercontent\.com/i.test(url);
+    resolveState.directHint = !kind && !resolveState.videoHint && !resolveState.githubHint && /^https?:\/\//i.test(url);
   } catch (err) {
     console.warn('[Yunx] pan_kind 失败：' + errorText(err));
     resolveState.kind = '';
@@ -1075,6 +1154,9 @@ function updateKindUi() {
     let className = 'chip chip-outline';
     if (resolveState.kind) {
       label = resolveState.kind;
+      className = 'chip chip-primary';
+    } else if (resolveState.videoHint) {
+      label = '视频链接';
       className = 'chip chip-primary';
     } else if (resolveState.githubHint) {
       label = 'GitHub 直链';
@@ -1416,6 +1498,7 @@ function buildFileRow(file, index) {
   const fileName = String(file.file_name || '未命名');
   const row = el('div', 'list-row file-row');
   row.dataset.fileName = fileName;
+  row.dataset.jobKey = jobKeyFor(file, index);
   row.dataset.index = String(index);
 
   const iconBox = el('div', 'file-icon' + (isDir ? ' folder' : ''));
@@ -1426,7 +1509,10 @@ function buildFileRow(file, index) {
   const title = el('div', 'list-row-title', fileName);
   title.title = fileName;
   main.append(title);
-  if (!isDir) main.append(el('div', 'list-row-sub', fmtSize(file.size)));
+  if (!isDir) {
+    const unknownSize = resolveState.direct && num(file.size) === 0;
+    main.append(el('div', 'list-row-sub', unknownSize ? '大小未知' : fmtSize(file.size)));
+  }
 
   const progress = el('div', 'file-progress');
   progress.hidden = true;
@@ -1450,41 +1536,51 @@ function buildFileRow(file, index) {
     row.classList.add('clickable');
     row.addEventListener('click', () => enterDir(file));
   } else {
+    const jKey = jobKeyFor(file, index);
     const downloadBtn = button('下载', 'btn btn-sm', (event) => {
       event.stopPropagation();
-      startFileDownload(file, index);
+      startFileDownload(file, index, jKey);
     });
     actions.append(downloadBtn);
   }
   row.append(actions);
 
   // 恢复进行中/刚完成任务的进度显示（切页再回来不丢状态）
-  if (!isDir && dlJobs.has(fileName)) paintJob(fileName);
+  const jKeyInit = jobKeyFor(file, index);
+  if (!isDir && dlJobs.has(jKeyInit)) paintJob(jKeyInit);
   return row;
 }
 
 /* ----------------------------- 8.4 下载与进度 ----------------------------- */
-function findFileRow(fileName) {
+function effectiveSaveDir() {
+  return String(setting('save_dir', '') || setting('effective_save_dir', '') || '');
+}
+
+/** 解析页行内任务 key：目录 + fid + 行序号 + 文件名，区分同名不同目录/不同行，绝不用清洗后的 task.name 反查 */
+function jobKeyFor(file, index) {
+  return currentDirFid() + '|' + String(file.fid || '') + '|' + index + '|' + String(file.file_name || '');
+}
+
+function findRowByJobKey(key) {
   const list = document.getElementById('rs-list');
   if (!list) return null;
   const rows = $$('.file-row', list);
-  for (const row of rows) {
-    if (row.dataset.fileName === fileName) return row;
+  for (const r of rows) {
+    if (r.dataset.jobKey === key) return r;
   }
   return null;
 }
 
-/** 把 dlJobs 里的状态画到文件行上（无 job 时恢复成普通「下载」行） */
-function paintJob(fileName) {
-  const row = findFileRow(fileName);
+/** 把 job 状态画到对应文件行（找不到当前挂载的行时只保留内存状态，切回该目录渲染时会重新 paint） */
+function paintJob(key) {
+  const row = findRowByJobKey(key);
   if (!row) return;
-  const job = dlJobs.get(fileName);
+  const job = dlJobs.get(key);
   const progress = $('.file-progress', row);
   const fill = progress ? $('.fill', progress) : null;
   const textEl = progress ? $('.p-text', progress) : null;
   const pctEl = progress ? $('.p-pct', progress) : null;
   const btn = $('.file-actions button', row);
-  const errEl = $('.err', row);
 
   if (!job) {
     if (progress) progress.hidden = true;
@@ -1492,15 +1588,12 @@ function paintJob(fileName) {
       fill.style.width = '0%';
       fill.classList.remove('is-done', 'is-error');
     }
-    if (errEl) {
-      errEl.hidden = true;
-      errEl.textContent = '';
-    }
     row.classList.remove('is-done');
     if (btn) {
       btn.disabled = false;
-      btn.textContent = '下载';
+      setText(btn, '下载');
       btn.classList.remove('is-busy');
+      btn.title = '';
     }
     return;
   }
@@ -1515,30 +1608,38 @@ function paintJob(fileName) {
       fill.classList.toggle('is-error', !!job.error);
     }
     if (textEl) {
-      if (job.error) textEl.textContent = job.error;
-      else if (job.done) textEl.textContent = '已保存到 ' + (job.path || '下载目录');
-      else if (job.active && job.phase === 'merging') textEl.textContent = '正在合成分片';
-      else if (total > 0) textEl.textContent = fmtSize(job.downloaded) + ' / ' + fmtSize(total);
-      else textEl.textContent = fmtSize(job.downloaded);
+      if (job.error) setText(textEl, '下载失败');
+      else if (job.done) {
+        setText(textEl, job.path ? '已保存到 ' + job.path : '已完成');
+      } else if (job.paused) setText(textEl, '已暂停');
+      else if (job.active && job.phase === 'merging') setText(textEl, '正在合成分片');
+      else if (total > 0) setText(textEl, fmtSize(job.downloaded) + ' / ' + fmtSize(total));
+      else setText(textEl, fmtSize(job.downloaded));
     }
-    if (pctEl) pctEl.textContent = job.error ? '' : percent.toFixed(1) + '%';
-  }
-  if (errEl) {
-    errEl.hidden = true;
-    errEl.textContent = '';
+    if (pctEl) setText(pctEl, job.error || total <= 0 ? '' : percent.toFixed(1) + '%');
   }
   row.classList.toggle('is-done', !!job.done);
   if (btn) {
-    btn.disabled = !!job.active || !!job.done;
-    btn.textContent = job.active ? '下载中…' : job.done ? '已完成' : job.error ? '重试' : '下载';
+    const label = job.active ? '下载中…' : job.done ? '已完成' : job.paused ? '已暂停' : job.error ? '重试' : '下载';
+    btn.disabled = !!job.active || !!job.done || !!job.paused;
+    setText(btn, label);
     btn.classList.toggle('is-busy', !!job.active);
+    btn.title = job.paused ? '任务已暂停，请到「下载」页继续或删除' : '';
   }
 }
 
-/** task-updated 事件：把任务管理器的下载进度同步到解析页对应文件行 */
+/** task-updated 事件：按真实 task.id 匹配解析页行内 job（不受文件名清洗/同名/特殊字符影响） */
 function syncJobFromTask(task) {
-  const name = String(task.name || '');
-  const job = dlJobs.get(name);
+  if (!task || task.id === undefined || task.id === null) return;
+  let foundKey = '';
+  let job = null;
+  for (const [key, j] of dlJobs.entries()) {
+    if (j.taskId !== undefined && j.taskId !== null && String(j.taskId) === String(task.id)) {
+      foundKey = key;
+      job = j;
+      break;
+    }
+  }
   if (!job) return;
   job.downloaded = num(task.downloaded);
   if (num(task.total) > 0) job.total = num(task.total);
@@ -1546,68 +1647,93 @@ function syncJobFromTask(task) {
   const st = String(task.status || '');
   if (st === 'done') {
     job.active = false;
+    job.paused = false;
     job.done = true;
     job.path = String(task.save_path || job.path);
     job.downloaded = job.total || job.downloaded;
-    paintJob(name);
-    toast('已保存到 ' + (job.path || '下载目录'), 'success', 4200);
+    paintJob(foundKey);
+    // 完成轻提示统一由全局 upsertTask 负责，避免同一任务双 toast
     window.setTimeout(() => {
-      if (dlJobs.get(name) === job) {
-        dlJobs.delete(name);
-        if (findFileRow(name)) paintJob(name);
+      if (dlJobs.get(foundKey) === job) {
+        dlJobs.delete(foundKey);
+        paintJob(foundKey);
       }
-    }, 2200);
+    }, 2400);
   } else if (st === 'failed' || st === 'error') {
     job.active = false;
+    job.paused = false;
     job.error = String(task.error || '下载失败');
-    paintJob(name);
+    paintJob(foundKey);
     window.setTimeout(() => {
-      if (dlJobs.get(name) === job) {
-        dlJobs.delete(name);
-        if (findFileRow(name)) paintJob(name);
+      if (dlJobs.get(foundKey) === job) {
+        dlJobs.delete(foundKey);
+        paintJob(foundKey);
       }
     }, 6000);
   } else if (st === 'paused') {
     job.active = false;
-    paintJob(name);
+    job.paused = true;
+    paintJob(foundKey);
   } else if (st === 'canceled') {
-    // 取消后清掉行内 job：恢复文件行的「下载」按钮，用户可以再次下载同一文件
-    dlJobs.delete(name);
-    if (findFileRow(name)) paintJob(name);
+    dlJobs.delete(foundKey);
+    paintJob(foundKey);
   } else {
     job.active = true;
-    paintJob(name);
+    job.paused = false;
+    paintJob(foundKey);
   }
 }
 
-/** 全局 download-progress 事件入口：更新对应文件行的进度条 */
+/** 旧版全局 download-progress 事件兼容入口（仅在唯一匹配行内 job 时更新，避免同名串扰） */
 function onDownloadProgress(payload) {
   const fileName = String(payload.file_name || '');
   if (!fileName) return;
-  const job = dlJobs.get(fileName);
-  if (!job || !job.active) return;
+  const matched = [];
+  for (const [key, j] of dlJobs.entries()) {
+    if (j.active && j.fileName === fileName) matched.push([key, j]);
+  }
+  if (matched.length !== 1) return;
+  const [key, job] = matched[0];
   job.downloaded = num(payload.downloaded);
   if (payload.total !== undefined && payload.total !== null) job.total = num(payload.total);
-  paintJob(fileName);
+  paintJob(key);
 }
 
 /**
- * 通用「获取下载链接」确认对话框：loading → 展示直链 + 是否下载（复制 / 取消 / 开始下载）→ 失败可重试。
- * fetch(forceNoSave) 返回 { url, name?, size?, noSave?, headers? }；返回 null 表示用户取消。
+ * 通用「获取下载链接」确认对话框：loading → 展示直链 + 保存目录 + 是否下载 → 失败可重试。
+ * 挂载在统一 #dialog-root 内并纳入 activeDialogClose 互斥：支持 Esc、点遮罩取消、焦点锁定、Tab 循环，
+ * 关闭后忽略迟到的取链回调。返回结果对象或 null（取消）。
  */
 function linkDialog({ fileName, size, fetch }) {
   return new Promise((resolve) => {
+    const root = document.getElementById('dialog-root') || document.body;
+    root.classList.remove('dialog-leaving');
+    if (typeof activeDialogClose === 'function') {
+      try { activeDialogClose(); } catch (_) {}
+    }
+    Array.from(root.querySelectorAll('.dialog-leaving')).forEach((node) => node.remove());
+    root.classList.add('open');
+
     const fileNameStr = String(fileName || '');
     const fileSize = Number(size) || 0;
     const overlay = el('div', 'dialog-overlay');
     const box = el('div', 'dialog');
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
+    box.setAttribute('tabindex', '-1');
     box.append(el('div', 'dialog-title', '获取下载链接'));
+
     const body = el('div', 'dialog-body stack');
     const status = el('div', 'fetch-status');
     const detail = el('div', 'hint');
+    const saveDirRow = el('div', 'hint link-save-dir');
+    const dirLabel = el('span', null, '保存到：');
+    const dirValue = el('span', 'mono', effectiveSaveDir());
+    saveDirRow.append(dirLabel, dirValue);
+    saveDirRow.hidden = !effectiveSaveDir();
     const err = el('div', 'err');
     err.hidden = true;
-    // 成功后才显示：完整下载直链（可查看/复制）+ 是否下载的确认
+
     const linkWrap = el('div', 'link-box');
     linkWrap.hidden = true;
     const linkText = el('textarea', 'textarea link-text');
@@ -1617,98 +1743,199 @@ function linkDialog({ fileName, size, fetch }) {
     linkWrap.append(linkText);
     const ask = el('div', 'hint', '是否下载？');
     ask.hidden = true;
-    body.append(status, detail, err, linkWrap, ask);
+    body.append(status, detail, saveDirRow, err, linkWrap, ask);
     box.append(body);
+
     const actions = el('div', 'dialog-actions');
     box.append(actions);
     overlay.append(box);
-    document.body.append(overlay);
+    root.append(overlay);
+
+    let closed = false;
+    let primaryBtn = null;
+    let copyBtn = null;
+    let latestResult = null;
 
     const close = (value) => {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener('keydown', onKey, true);
+      if (activeDialogClose === cancel) activeDialogClose = null;
       overlay.classList.add('dialog-leaving');
       window.setTimeout(() => {
         overlay.remove();
-        resolve(value);
+        if (!root.children.length && root.id === 'dialog-root') root.classList.remove('open');
       }, 180);
+      resolve(value);
     };
+    const cancel = () => close(null);
+
+    const fillDetail = (name, rawSize, noSave) => {
+      detail.replaceChildren();
+      detail.append(el('span', null, String(name || fileNameStr)));
+      const n = Number(rawSize) || 0;
+      if (n > 0) {
+        detail.append(document.createTextNode(' · '), el('span', null, fmtSize(n)));
+      } else if (rawSize !== undefined && rawSize !== null && Number(rawSize) >= 0) {
+        detail.append(document.createTextNode(' · '), el('span', null, '大小未知'));
+      } else if (!n) {
+        detail.append(document.createTextNode(' · '), el('span', null, '大小未知'));
+      }
+      if (noSave) {
+        const tag = el('span', 'chip chip-outline link-nosave-tag', '免转存');
+        detail.append(tag);
+      }
+      setText(dirValue, effectiveSaveDir());
+      saveDirRow.hidden = !effectiveSaveDir();
+    };
+
     const copyLink = async () => {
+      let ok = false;
       try {
         await navigator.clipboard.writeText(linkText.value);
-        toast('已复制链接', 'success', 2000);
+        ok = true;
       } catch (_) {
         try {
           linkText.focus();
           linkText.select();
           document.execCommand('copy');
-          toast('已复制链接', 'success', 2000);
-        } catch (e2) {
-          toast('复制失败，请手动选中复制', 'error', 3000);
+          ok = true;
+        } catch (_) {}
+      }
+      if (closed) return;
+      if (ok) {
+        toast('已复制链接', 'success', 2000);
+        if (copyBtn) {
+          setText(copyBtn, '已复制');
+          window.setTimeout(() => {
+            if (!closed && copyBtn.isConnected) setText(copyBtn, '复制链接');
+          }, 1500);
         }
+      } else {
+        toast('复制失败，请手动选中复制', 'error', 3000);
       }
     };
+
     const showLoading = () => {
-      actions.replaceChildren(button('取消', 'btn btn-ghost', () => close(null)));
+      if (closed) return;
+      latestResult = null;
+      primaryBtn = null;
+      copyBtn = null;
+      const cancelBtn = button('取消', 'btn btn-ghost', cancel);
+      actions.replaceChildren(cancelBtn);
       status.hidden = false;
-      status.textContent = '正在获取下载链接…';
+      setText(status, '正在获取下载链接…');
       status.classList.add('loading');
-      detail.textContent = fileNameStr + (fileSize ? ' · ' + fmtSize(fileSize) : '');
+      fillDetail(fileNameStr, fileSize > 0 ? fileSize : undefined, false);
       err.hidden = true;
       linkWrap.hidden = true;
       linkText.value = '';
       ask.hidden = true;
+      cancelBtn.focus();
     };
     const showReady = (result) => {
+      if (closed) return;
+      latestResult = result;
       actions.replaceChildren();
-      // 成功：隐藏「已获取下载链接」状态行（标题已说明），只留文件信息 + 链接 + 是否下载
       status.hidden = true;
       status.classList.remove('loading');
-      detail.textContent = (result.name || fileNameStr) + (result.size ? ' · ' + fmtSize(result.size) : '') + (result.noSave ? ' · 免转存' : '');
+      const effectiveSize = result.size !== undefined && result.size !== null ? num(result.size) : fileSize;
+      fillDetail(result.name || fileNameStr, effectiveSize, !!result.noSave);
       err.hidden = true;
       linkWrap.hidden = false;
       linkText.value = String(result.url || '');
       ask.hidden = false;
-      actions.append(
-        button('取消', 'btn btn-ghost', () => close(null)),
-        button('复制链接', 'btn btn-outline', copyLink),
-        button('开始下载', 'btn', () => close(result))
-      );
+      const cancelBtn = button('取消', 'btn btn-ghost', cancel);
+      copyBtn = button('复制链接', 'btn btn-outline', copyLink);
+      primaryBtn = button('开始下载', 'btn', () => close(latestResult || result));
+      actions.append(cancelBtn, copyBtn, primaryBtn);
+      primaryBtn.focus();
     };
     const showError = (message, canRetryNoSave) => {
+      if (closed) return;
+      latestResult = null;
+      primaryBtn = null;
+      copyBtn = null;
       actions.replaceChildren();
       status.hidden = false;
-      status.textContent = '获取下载链接失败';
+      setText(status, '获取下载链接失败');
       status.classList.remove('loading');
       err.hidden = false;
       err.textContent = message;
       linkWrap.hidden = true;
       linkText.value = '';
       ask.hidden = true;
-      actions.append(button('取消', 'btn btn-ghost', () => close(null)));
+      actions.append(button('取消', 'btn btn-ghost', cancel));
       if (canRetryNoSave) {
         actions.append(button('改用免转存下载', 'btn btn-outline', () => runFetch(true)));
       }
-      actions.append(button('重试', 'btn', () => runFetch(false)));
+      primaryBtn = button('重试', 'btn', () => runFetch(false));
+      actions.append(primaryBtn);
+      primaryBtn.focus();
     };
 
     let forceNoSave = false;
     async function runFetch(noSave) {
+      if (closed) return;
       forceNoSave = noSave;
       showLoading();
       try {
         const result = await fetch(forceNoSave);
+        if (closed) return;
         showReady(result || {});
       } catch (e) {
-        // 后端失败时可能返回 JSON 字符串 { message, canRetryNoSave }
+        if (closed) return;
+        let rawStr = String((e && (e.raw || e.message)) || e || '');
         let message = errorText(e);
         let canRetryNoSave = false;
         try {
-          const parsed = JSON.parse(String(e));
-          if (parsed && parsed.message) message = String(parsed.message);
+          const start = rawStr.indexOf('{');
+          const parsed = JSON.parse(start >= 0 ? rawStr.slice(start) : rawStr);
+          if (parsed && parsed.message) message = errorText(String(parsed.message));
           if (parsed && parsed.canRetryNoSave) canRetryNoSave = true;
         } catch (_) {}
         showError(message, canRetryNoSave && !forceNoSave);
       }
     }
+
+    const onKey = (event) => {
+      if (closed) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        cancel();
+        return;
+      }
+      if (event.key === 'Tab') {
+        const items = $$('button:not(:disabled), textarea:not(:disabled)', box);
+        if (!items.length) return;
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (event.shiftKey && (document.activeElement === first || !box.contains(document.activeElement))) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && (document.activeElement === last || !box.contains(document.activeElement))) {
+          event.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+      if (event.key === 'Enter') {
+        const target = event.target;
+        if (target && target.tagName === 'TEXTAREA') return; // textarea 内 Enter 用于查看/选择链接
+        if (target && target.tagName === 'BUTTON') return;
+        if (primaryBtn && !primaryBtn.disabled && primaryBtn.isConnected) {
+          event.preventDefault();
+          primaryBtn.click();
+        }
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    overlay.addEventListener('mousedown', (event) => {
+      if (event.target === overlay) cancel();
+    });
+    activeDialogClose = cancel;
+
     runFetch(false);
   });
 }
@@ -1722,7 +1949,7 @@ function prepareLinkDialog(file, index) {
     fetch: async (noSave) => {
       // 普通链接（非网盘）：解析时已拿到直链 → 直接展示链接并确认是否下载
       if (resolveState.direct) {
-        return { url: String(file.fid || ''), name: fileName, size: num(file.size), noSave: false };
+        return { url: String(file.fid || ''), name: fileName, size: num(file.size), noSave: false, headers: [] };
       }
       return invoke('pan_prepare_link', {
         shareUrl: currentShareUrl(),
@@ -1735,42 +1962,58 @@ function prepareLinkDialog(file, index) {
   });
 }
 
-/** 下载单个分享文件：先取链（进度对话框）→ 创建下载任务（下载页可见） */
-async function startFileDownload(file, index) {
+/** 下载单个分享文件：先取链（确认对话框）→ 创建下载任务（记录真实 taskId 关联行内进度） */
+async function startFileDownload(file, index, keyArg) {
   const fileName = String(file.file_name || '');
-  const existing = dlJobs.get(fileName);
-  if (existing && existing.active) return;
+  const key = keyArg || jobKeyFor(file, index);
+  const existing = dlJobs.get(key);
+  if (existing && existing.active) {
+    toast('该文件正在下载中', 'info');
+    return;
+  }
 
-  // 网盘/普通链接统一：先弹「获取下载链接」对话框 → 展示直链 → 用户确认是否下载
   const prepared = await prepareLinkDialog(file, index);
   if (!prepared || !prepared.url) return;
 
   const job = {
+    taskId: null,
+    fileName,
     active: true,
     done: false,
+    paused: false,
     error: '',
     downloaded: 0,
     total: num(prepared.size !== undefined ? prepared.size : file.size),
     path: '',
   };
-  dlJobs.set(fileName, job);
-  paintJob(fileName);
+  dlJobs.set(key, job);
+  paintJob(key);
 
   try {
     const savePath = String(setting('save_dir', '') || '');
-    // 交给任务管理器：下载页可见、可暂停/继续/重试，进度经 task-updated 事件回到行内
-    await invoke('task_add', {
+    const headers = Array.isArray(prepared.headers) ? prepared.headers : [];
+    // 交给任务管理器：下载页可见、可暂停/重试，进度经 task-updated 按 taskId 回到行内
+    const taskIdValue = await invoke('task_add', {
       url: prepared.url,
       fileName,
-      headers: [],
+      headers,
       saveDir: savePath,
       engine: String(setting('engine', 'builtin') || 'builtin'),
       threads: currentThreads(),
     });
+    job.taskId = taskIdValue;
+    toast('已加入下载队列', 'success');
+    // task_add 内部会先发一次初始 task-updated（早于 Promise resolve），这里主动对齐一次避免漏掉初始态
+    try {
+      const list = await invoke('task_list');
+      const t = (Array.isArray(list) ? list : []).find((item) => String(item.id) === String(taskIdValue));
+      if (t) syncJobFromTask(t);
+    } catch (_) {}
   } catch (err) {
+    if (dlJobs.get(key) !== job) return;
     job.active = false;
     job.error = errorText(err);
-    paintJob(fileName);
+    paintJob(key);
     toast('加入下载失败：' + job.error, 'error', 5000);
   }
 }
@@ -1915,6 +2158,8 @@ const ENGINE_LABELS = {
   gopeed: 'Gopeed',
 };
 
+const ACTIVE_LIST_STATUSES = new Set(['queued', 'running']);
+
 function renderDownload(host) {
   downloadState.host = host;
   buildDownload(host);
@@ -1937,187 +2182,422 @@ function scheduleDownloadRepaint() {
 }
 
 async function loadTasks(notifyError = false) {
-  if (downloadState.loading) return;
+  // 加载中再收到刷新请求时登记补刷一次，而不是直接丢弃（避免删了卡片又被旧快照画回来）
+  if (downloadState.loading) {
+    downloadState.reloadQueued = true;
+    return;
+  }
   downloadState.loading = true;
+  const seq = (downloadState.loadSeq || 0) + 1;
+  downloadState.loadSeq = seq;
   try {
     const tasks = await invoke('task_list');
-    downloadState.tasks = Array.isArray(tasks) ? tasks : [];
-    downloadState.error = '';
+    if (seq === downloadState.loadSeq) {
+      downloadState.tasks = Array.isArray(tasks) ? tasks : [];
+      downloadState.error = '';
+    }
   } catch (err) {
-    downloadState.error = errorText(err);
-    if (notifyError) toast('读取下载任务失败：' + downloadState.error, 'error', 4000);
+    if (seq === downloadState.loadSeq) {
+      downloadState.error = errorText(err);
+      if (notifyError) toast('读取下载任务失败：' + downloadState.error, 'error', 4000);
+    }
   } finally {
     downloadState.loading = false;
     repaintDownload();
+    if (downloadState.reloadQueued) {
+      downloadState.reloadQueued = false;
+      loadTasks(false);
+    }
+  }
+}
+
+function findTaskById(id) {
+  return downloadState.tasks.find((t) => String(taskId(t)) === String(id)) || null;
+}
+
+function ensureDownloadShell(host) {
+  if (downloadState.ui && downloadState.ui.root.parentNode === host) return downloadState.ui;
+  host.replaceChildren();
+  const headHost = el('div');
+  const placeholderBox = el('div');
+  const groupsWrap = el('div', 'stack dl-groups');
+  host.append(headHost, placeholderBox, groupsWrap);
+
+  // 页头只创建一次：副标题与刷新按钮状态原地更新
+  const refreshBtn = button('', 'icon-btn', () => loadTasks(true));
+  refreshBtn.title = '刷新任务列表';
+  refreshBtn.innerHTML = icon('refresh');
+  const pageSub = el('div', 'page-sub');
+  const pageHead = el('div', 'page-head');
+  const textBox = el('div', 'grow');
+  textBox.append(el('h1', 'page-title', '下载'), pageSub);
+  pageHead.append(textBox, refreshBtn);
+  headHost.append(pageHead);
+
+  const ongoingTitle = el('div', 'section-title');
+  const finishedTitle = el('div', 'section-title');
+  const ui = {
+    root: groupsWrap,
+    headHost,
+    pageSub,
+    refreshBtn,
+    placeholderBox,
+    groupsWrap,
+    ongoingTitle,
+    finishedTitle,
+    cardMap: new Map(),
+    lastPhSig: null,
+  };
+  downloadState.ui = ui;
+  return ui;
+}
+
+function setSectionTitle(node, label, count) {
+  // 两个独立文本节点：标签走整词 i18n 词典，「· 数字」部分无中文不参与翻译
+  if (node.children.length !== 2) {
+    node.replaceChildren(el('span', null, label), el('span', 'dl-sec-count', ' · ' + count));
+  } else {
+    setText(node.firstElementChild, label);
+    setText(node.lastElementChild, ' · ' + count);
   }
 }
 
 function buildDownload(host) {
-  host.replaceChildren();
-  const refreshBtn = button('', 'icon-btn', () => loadTasks(true));
-  refreshBtn.title = '刷新任务列表';
-  refreshBtn.innerHTML = icon('refresh');
-  if (downloadState.loading) refreshBtn.disabled = true;
+  const ui = ensureDownloadShell(host);
+  ui.refreshBtn.disabled = !!downloadState.loading;
 
-  const ongoing = downloadState.tasks.filter((task) => ACTIVE_STATUSES.has(taskStatus(task)));
-  const subtitle = downloadState.tasks.length
-    ? (ongoing.length ? ongoing.length + ' 个进行中 · 共 ' + downloadState.tasks.length + ' 个任务' : '共 ' + downloadState.tasks.length + ' 个任务')
-    : '下载任务会显示在这里';
-  host.append(buildPageHead('下载', subtitle, refreshBtn));
-
-  if (downloadState.loading && !downloadState.tasks.length) {
-    const loading = el('div', 'loading-block');
-    loading.innerHTML = '<span class="spinner"></span>正在读取下载任务…';
-    host.append(loading);
-    return;
-  }
-
-  if (downloadState.error && !downloadState.tasks.length) {
-    const card = el('div', 'card stack');
-    card.append(el('div', 'err', '读取下载任务失败：' + downloadState.error));
-    card.append(button('重试', 'btn btn-sm btn-outline', () => loadTasks(true)));
-    host.append(card);
-    return;
-  }
+  const runningCount = downloadState.tasks.filter((task) => ACTIVE_LIST_STATUSES.has(taskStatus(task))).length;
+  // paused 仍放在上方分组方便操作，但副标题的「下载中」计数只算 queued/running，避免暂停被误报下载中
+  const ongoingGroup = downloadState.tasks.filter((task) => ACTIVE_STATUSES.has(taskStatus(task)));
+  const finishedGroup = downloadState.tasks.filter((task) => !ACTIVE_STATUSES.has(taskStatus(task)));
 
   if (!downloadState.tasks.length) {
-    host.append(
-      emptyState(
-        'download',
-        '暂无下载任务',
-        '去解析页粘贴分享链接，解析后点击文件即可开始下载',
-        button('去解析', 'btn btn-sm', () => router.go('resolve'))
-      )
-    );
-    return;
+    setText(ui.pageSub, '下载任务会显示在这里');
+  } else if (runningCount > 0) {
+    setText(ui.pageSub, runningCount + ' 个下载中 · 共 ' + downloadState.tasks.length + ' 个任务');
+  } else {
+    setText(ui.pageSub, '共 ' + downloadState.tasks.length + ' 个任务');
   }
 
-  const finished = downloadState.tasks.filter((task) => !ACTIVE_STATUSES.has(taskStatus(task)));
-  const wrap = el('div', 'stack');
-  if (ongoing.length) {
-    wrap.append(el('div', 'section-title', '进行中 · ' + ongoing.length));
-    ongoing.forEach((task) => wrap.append(buildTaskCard(task)));
+  // 占位区只在占位类型变化时重绘
+  const phSig = downloadState.loading && !downloadState.tasks.length
+    ? 'loading'
+    : downloadState.error && !downloadState.tasks.length
+      ? 'error:' + downloadState.error
+      : !downloadState.tasks.length
+        ? 'empty'
+        : '';
+  if (phSig !== ui.lastPhSig) {
+    ui.lastPhSig = phSig;
+    ui.placeholderBox.replaceChildren();
+    if (phSig === 'loading') {
+      const loading = el('div', 'loading-block');
+      loading.innerHTML = '<span class="spinner"></span><span>正在读取下载任务…</span>';
+      ui.placeholderBox.append(loading);
+    } else if (phSig.startsWith('error:')) {
+      const card = el('div', 'card stack');
+      card.append(el('div', 'err', '读取下载任务失败：' + downloadState.error));
+      card.append(button('重试', 'btn btn-sm btn-outline', () => loadTasks(true)));
+      ui.placeholderBox.append(card);
+    } else if (phSig === 'empty') {
+      ui.placeholderBox.append(
+        emptyState(
+          'download',
+          '暂无下载任务',
+          '去解析页粘贴分享链接，解析后点击文件即可开始下载',
+          button('去解析', 'btn btn-sm', () => router.go('resolve'))
+        )
+      );
+    }
   }
-  if (finished.length) {
-    wrap.append(el('div', 'section-title', '已结束 · ' + finished.length));
-    finished.forEach((task) => wrap.append(buildTaskCard(task)));
+  ui.groupsWrap.style.display = phSig ? 'none' : '';
+
+  // 清理已删除任务的卡片缓存
+  const alive = new Set(downloadState.tasks.map((t) => taskId(t)));
+  for (const [id, card] of ui.cardMap.entries()) {
+    if (!alive.has(id)) {
+      card.remove();
+      ui.cardMap.delete(id);
+    }
   }
-  host.append(wrap);
+
+  // 复用卡片节点：平时只 patch 文本/宽度，节点不动 → 不丢焦点、不闪悬停、保留文本选区
+  for (const task of downloadState.tasks) {
+    const id = taskId(task);
+    let card = ui.cardMap.get(id);
+    if (!card) {
+      card = createTaskCardNode(task);
+      ui.cardMap.set(id, card);
+    } else {
+      patchTaskCard(card, task);
+    }
+  }
+
+  // 计算期望节点顺序；仅当顺序真的变化（新增/跨组移动/状态分组变化）时才移动节点
+  const desired = [];
+  if (ongoingGroup.length) {
+    desired.push(ui.ongoingTitle);
+    ongoingGroup.forEach((task) => desired.push(ui.cardMap.get(taskId(task))));
+  }
+  if (finishedGroup.length) {
+    desired.push(ui.finishedTitle);
+    finishedGroup.forEach((task) => desired.push(ui.cardMap.get(taskId(task))));
+  }
+  if (ongoingGroup.length) setSectionTitle(ui.ongoingTitle, '进行中', ongoingGroup.length);
+  if (finishedGroup.length) setSectionTitle(ui.finishedTitle, '已结束', finishedGroup.length);
+
+  // 最小移动：从后往前只把「下一个兄弟不对」的节点 insertBefore 到正确位置；
+  // 已就位的卡片绝不 append 移动（DOM 节点移动会丢内部焦点和文本选区）
+  // 先剔除已不在 desired 中的节点（如某组已空时的旧「进行中 / 已结束」分组标题），再最小移动卡片
+  const desiredSet = new Set(desired.filter(Boolean));
+  for (const child of Array.from(ui.groupsWrap.children)) {
+    if (!desiredSet.has(child)) child.remove();
+  }
+  let nextNode = null;
+  for (let i = desired.length - 1; i >= 0; i--) {
+    const node = desired[i];
+    if (!node) continue;
+    // 必须已挂载在 groupsWrap 内且紧邻下一个兄弟就是 nextNode 才算就位（nextNode=null 对应容器末尾 insertBefore 等价 append）
+    if (node.parentNode !== ui.groupsWrap || node.nextSibling !== nextNode) {
+      ui.groupsWrap.insertBefore(node, nextNode);
+    }
+    nextNode = node;
+  }
 }
 
-/** 任务状态徽标 */
 function statusBadge(status) {
   return el('span', 'badge ' + (STATUS_BADGE[status] || ''), STATUS_TEXT[status] || status || '未知');
 }
 
+function createTaskCardNode(task) {
+  const card = el('div', 'task-card');
+  card.dataset.taskId = taskId(task);
+  card._ui = {};
+  card._actionBusy = false;
+  const ui = card._ui;
+
+  ui.name = el('div', 'task-name');
+  ui.meta = el('div', 'task-meta');
+  ui.badge = el('span', 'badge');
+  ui.speed = el('span', 'task-meta-muted');
+  ui.engine = el('span', 'task-meta-muted');
+  ui.time = el('span', 'task-meta-muted');
+  ui.meta.append(ui.badge, ui.speed, ui.engine, ui.time);
+
+  ui.progress = el('div', 'progress');
+  ui.fill = el('div', 'fill');
+  ui.progress.append(ui.fill);
+  ui.progMeta = el('div', 'progress-meta');
+  ui.metaLeft = el('span', null);
+  ui.metaRight = el('span', null);
+  ui.progMeta.append(ui.metaLeft, ui.metaRight);
+
+  ui.pathRow = el('div', 'task-path is-clickable');
+  ui.pathRow.innerHTML = icon('folder');
+  ui.pathText = el('span', 'mono');
+  ui.pathRow.append(ui.pathText);
+  ui.pathRow.addEventListener('click', () => openTaskLocation(task.id));
+
+  ui.err = el('div', 'err');
+  ui.actions = el('div', 'task-actions');
+
+  card.append(ui.name, ui.meta, ui.progress, ui.progMeta, ui.pathRow, ui.err, ui.actions);
+  ui.btnSig = '';
+  patchTaskCard(card, task);
+  return card;
+}
+
 function buildTaskCard(task) {
+  return createTaskCardNode(task);
+}
+
+function patchTaskCard(card, task) {
+  const ui = card._ui;
   const status = taskStatus(task);
   const total = taskTotal(task);
   const downloaded = taskDownloaded(task);
   const percent = total > 0 ? Math.min(100, (downloaded * 100) / total) : status === 'done' ? 100 : 0;
-  // 分片全部下载完成后进入合并阶段：进度条下方显示「正在合成分片」
   const merging = status === 'running' && taskPhase(task) === 'merging';
 
-  const card = el('div', 'task-card');
-  card.dataset.taskId = taskId(task);
-  card.append(el('div', 'task-name', taskName(task)));
+  card.dataset.status = status;
+  setText(ui.name, taskName(task));
+  if (ui.name.title !== taskName(task)) ui.name.title = taskName(task);
 
-  // 状态行：徽标 + 速度 + 引擎 + 创建时间
-  const meta = el('div', 'task-meta');
-  meta.append(statusBadge(status));
-  if (status === 'running' && taskSpeed(task) > 0) meta.append(el('span', 'task-meta-muted', fmtSpeed(taskSpeed(task))));
-  if (taskEngine(task)) meta.append(el('span', 'task-meta-muted', ENGINE_LABELS[taskEngine(task)] || taskEngine(task)));
+  ui.badge.className = 'badge ' + (STATUS_BADGE[status] || '');
+  setText(ui.badge, STATUS_TEXT[status] || status || '未知');
+
+  const speedText = status === 'running' && taskSpeed(task) > 0 ? fmtSpeed(taskSpeed(task)) : '';
+  ui.speed.hidden = !speedText;
+  setText(ui.speed, speedText);
+  ui.engine.hidden = !taskEngine(task);
+  setText(ui.engine, ENGINE_LABELS[taskEngine(task)] || taskEngine(task));
   const created = relTime(taskCreated(task));
-  if (created) meta.append(el('span', 'task-meta-muted', created));
-  card.append(meta);
+  ui.time.hidden = !created;
+  setText(ui.time, created);
 
-  // 进度条（进行中 / 暂停 / 完成都展示）
   const showProgress = ['queued', 'running', 'paused', 'done'].includes(status) || total > 0 || downloaded > 0;
+  ui.progress.hidden = !showProgress;
+  ui.progMeta.hidden = !showProgress;
   if (showProgress) {
-    const progress = el('div', 'progress');
-    const fill = el('div', 'fill' + (status === 'done' ? ' is-done' : status === 'error' ? ' is-error' : ''));
-    fill.style.width = percent.toFixed(1) + '%';
-    progress.append(fill);
-    card.append(progress);
-
-    const metaRow = el('div', 'progress-meta');
-    metaRow.append(el('span', null, total > 0 ? fmtSize(downloaded) + ' / ' + fmtSize(total) : fmtSize(downloaded)));
-    if (merging) {
-      metaRow.append(el('span', 'merging-text', '正在合成分片'));
-    } else {
-      metaRow.append(el('span', null, total > 0 ? percent.toFixed(1) + '%' : status === 'done' ? '100%' : ''));
-    }
-    card.append(metaRow);
+    ui.fill.style.width = percent.toFixed(1) + '%';
+    ui.fill.classList.toggle('is-done', status === 'done');
+    ui.fill.classList.toggle('is-error', status === 'error');
+    setText(ui.metaLeft, total > 0 ? fmtSize(downloaded) + ' / ' + fmtSize(total) : fmtSize(downloaded));
+    setText(ui.metaRight, merging ? '正在合成分片' : (total > 0 ? percent.toFixed(1) + '%' : status === 'done' ? '100%' : ''));
   }
 
-  // 保存路径（完成 / 暂停 / 失败时展示）
   const savePath = taskSavePath(task);
-  if (savePath && (status === 'done' || status === 'paused' || status === 'error')) {
-    const pathRow = el('div', 'task-path');
-    pathRow.innerHTML = icon('folder') + '<span class="mono">' + esc(savePath) + '</span>';
-    card.append(pathRow);
+  ui.pathRow.hidden = !savePath;
+  if (savePath) {
+    setText(ui.pathText, savePath);
+    if (ui.pathRow.title !== '点击打开文件所在位置') ui.pathRow.title = '点击打开文件所在位置';
   }
 
-  // 失败原因
-  if (status === 'error') {
-    const message = taskError(task);
-    if (message) card.append(el('div', 'err', message));
-  }
+  const errMsg = status === 'error' ? taskError(task) : '';
+  ui.err.hidden = !errMsg;
+  setText(ui.err, errMsg);
 
-  // 操作按钮（按状态区分）
-  const actions = el('div', 'task-actions');
+  const btnSig = status + '|' + (status === 'error' || status === 'canceled' || status === 'done' ? 'f' : 'a');
+  if (ui.btnSig !== btnSig) {
+    ui.btnSig = btnSig;
+    renderTaskCardActions(card, task);
+  }
+}
+
+function renderTaskCardActions(card, task) {
+  const status = taskStatus(task);
+  const id = taskField(task, 'id');
+  const ui = card._ui;
+  ui.actions.replaceChildren();
+  const add = (label, cls, fn) => ui.actions.append(button(label, cls, fn));
+
   if (status === 'running' || status === 'queued') {
-    if (status === 'running') actions.append(button('暂停', 'btn btn-xs btn-outline', () => runTaskAction(task, 'pause')));
-    actions.append(button('取消', 'btn btn-xs btn-ghost', () => runTaskAction(task, 'cancel')));
+    if (status === 'running') add('暂停', 'btn btn-xs btn-outline', () => runTaskAction(id, 'pause', card));
+    add('取消', 'btn btn-xs btn-ghost', () => runTaskAction(id, 'cancel', card));
   } else if (status === 'paused') {
-    actions.append(button('继续', 'btn btn-xs', () => runTaskAction(task, 'resume')));
-    actions.append(button('取消', 'btn btn-xs btn-ghost', () => runTaskAction(task, 'cancel')));
-  } else if (status === 'error') {
-    actions.append(button('重试', 'btn btn-xs btn-outline', () => runTaskAction(task, 'retry')));
-    actions.append(button('删除', 'btn btn-xs btn-ghost', () => removeTask(task)));
+    add('继续', 'btn btn-xs', () => runTaskAction(id, 'resume', card));
+    add('取消', 'btn btn-xs btn-ghost', () => runTaskAction(id, 'cancel', card));
+    add('删除', 'btn btn-xs btn-ghost', () => removeTask(id));
+  } else if (status === 'error' || status === 'canceled') {
+    add('重试', 'btn btn-xs btn-outline', () => runTaskAction(id, 'retry', card));
+    add('删除', 'btn btn-xs btn-ghost', () => removeTask(id));
+  } else if (status === 'done') {
+    add('打开所在位置', 'btn btn-xs btn-outline', () => openTaskLocation(id));
+    add('删除', 'btn btn-xs btn-ghost', () => removeTask(id));
   } else {
-    actions.append(button('删除', 'btn btn-xs btn-ghost', () => removeTask(task)));
+    add('删除', 'btn btn-xs btn-ghost', () => removeTask(id));
   }
-  card.append(actions);
-  return card;
+  if (card._actionBusy) setCardActionsDisabled(card, true);
+}
+
+function setCardActionsDisabled(card, disabled) {
+  if (!card || !card._ui) return;
+  card._ui.actions.querySelectorAll('button').forEach((b) => { b.disabled = disabled; });
+}
+
+async function openTaskLocation(idOrTask) {
+  const id = typeof idOrTask === 'object' ? taskField(idOrTask, 'id') : idOrTask;
+  try {
+    await invoke('task_open_location', { id });
+  } catch (err) {
+    toast(errorText(err), 'error', 4200);
+  }
 }
 
 const TASK_ACTIONS = {
   pause: { command: 'task_pause', done: '已暂停' },
-  resume: { command: 'task_resume', done: '已继续' },
+  resume: { command: 'task_resume', done: '已重新开始下载' },
   cancel: { command: 'task_cancel', done: '已取消' },
   retry: { command: 'task_retry', done: '已重新开始' },
 };
 
-async function runTaskAction(task, action) {
+async function runTaskAction(idOrTask, action, card) {
   const config = TASK_ACTIONS[action];
   if (!config) return;
+  const id = typeof idOrTask === 'object' ? taskField(idOrTask, 'id') : idOrTask;
+  if (card && card._actionBusy) return;
+  if (card) {
+    card._actionBusy = true;
+    setCardActionsDisabled(card, true);
+  }
+
   try {
-    await invoke(config.command, { id: taskField(task, 'id') });
-    toast(config.done + '：' + taskName(task), 'success');
+    if (action === 'resume') {
+      const latest = findTaskById(id) || (typeof idOrTask === 'object' ? idOrTask : null);
+      if (latest && taskDownloaded(latest) > 0) {
+        const ok = await confirmDialog({
+          title: '重新开始下载',
+          body: '当前版本暂不支持断点续传，继续下载将从头重新开始，已下载进度不会保留。',
+          confirmText: '重新开始下载',
+          cancelText: '取消',
+        });
+        if (!ok) return;
+      }
+    }
+    await invoke(config.command, { id });
+    toast(config.done, 'success');
     await loadTasks(false);
   } catch (err) {
-    toast('操作失败：' + errorText(err), 'error', 4000);
+    toast('操作失败：' + errorText(err), 'error', 4200);
+    await loadTasks(false);
+  } finally {
+    if (card) {
+      card._actionBusy = false;
+      setCardActionsDisabled(card, false);
+    }
   }
 }
 
-async function removeTask(task) {
-  const confirmed = await dialog({
-    title: '删除任务',
-    body:
-      '<p>确定删除任务「' + esc(taskName(task)) + '」吗？</p>' +
-      '<p>本地已下载的文件不会被删除。</p>',
-    confirmText: '删除',
-    danger: true,
-  });
-  if (!confirmed) return;
-  try {
-    await invoke('task_remove', { id: taskField(task, 'id'), deleteLocal: false });
-    toast('已删除任务', 'success');
-    await loadTasks(false);
-  } catch (err) {
-    toast('删除失败：' + errorText(err), 'error', 4000);
+async function removeTask(idOrTask) {
+  const id = typeof idOrTask === 'object' ? taskField(idOrTask, 'id') : idOrTask;
+  const task = findTaskById(id) || (typeof idOrTask === 'object' ? idOrTask : null);
+  const name = task ? taskName(task) : '';
+  const status = task ? taskStatus(task) : '';
+  const savePath = task ? taskSavePath(task) : '';
+  const canDeleteLocal = status === 'done' && !!savePath;
+
+  const body = el('div', 'task-remove-body');
+  const line1 = el('p', null);
+  line1.append(el('span', null, '确定删除任务：'), el('span', 'mono', name));
+  body.append(line1);
+
+  const label = el('label', 'task-remove-check');
+  const chk = el('input');
+  chk.type = 'checkbox';
+  chk.checked = false; // 默认不删本地文件，防误删
+  chk.disabled = !canDeleteLocal;
+  label.append(chk, el('span', null, '同时删除本地文件'));
+  body.append(label);
+
+  if (canDeleteLocal) {
+    const pathEl = el('div', 'hint mono task-remove-path', savePath);
+    pathEl.title = savePath;
+    body.append(pathEl);
+  } else {
+    body.append(el('div', 'hint', '尚未生成完整本地文件，删除任务只会清理临时分片'));
   }
+
+  await dialog({
+    title: '删除任务',
+    body,
+    confirmText: '删除',
+    cancelText: '取消',
+    danger: true,
+    onConfirm: async () => {
+      // 后端删本地文件失败会抛错：弹窗保持打开并显示原因，任务记录保留
+      const removedFile = await invoke('task_remove', { id, deleteLocal: canDeleteLocal && chk.checked });
+      downloadState.tasks = downloadState.tasks.filter((t) => String(taskId(t)) !== String(id));
+      // 同步清掉解析页对应的行内 job（paused 的 job 不会自动超时清理，不删会留下禁用「已暂停」）
+      for (const [k, job] of Array.from(dlJobs.entries())) {
+        if (job.taskId !== undefined && job.taskId !== null && String(job.taskId) === String(id)) {
+          dlJobs.delete(k);
+          paintJob(k);
+        }
+      }
+      toast(removedFile ? '已删除任务和本地文件' : '已删除任务', 'success');
+      await loadTasks(false);
+    },
+  });
 }
 
 /** task-updated 事件：更新内存里的任务并刷新列表（完成时轻提示） */
@@ -2156,11 +2636,23 @@ const Yunx = {
   fmtSpeed,
   escapeHtml: esc,
   linkConfirmDialog: linkDialog,
+  currentThreads,
+  currentEngine,
+  openTaskLocation,
+  effectiveSaveDir,
 };
 
 window.Yunx = Yunx;
 
+let bootResumePage = '';
+
 async function boot() {
+  try {
+    bootResumePage = String(sessionStorage.getItem('yunx.resumePage') || '');
+    sessionStorage.removeItem('yunx.resumePage');
+  } catch (_) {
+    bootResumePage = '';
+  }
   // 恢复上次保存的 Cookie（解析页会用到）
   resolveState.cookie = readStoredCookie();
 
@@ -2183,7 +2675,8 @@ async function boot() {
 
   // 启动后自动检查更新：有新版时弹窗提醒（避免用户错过重要更新）
   window.setTimeout(() => {
-    checkUpdateOnStartup();
+    // 切换语言 reload 回到原页面时不重复弹启动更新提示
+    if (!bootResumePage) checkUpdateOnStartup();
   }, 2500);
 }
 
@@ -2227,7 +2720,8 @@ try {
     console.error('[Yunx] 页面模块加载失败：./pages/about.js', err);
   }
 
-  await router.go('resolve');
+  const initialPage = bootResumePage || 'resolve';
+  if (!(await router.go(initialPage))) await router.go('resolve');
 } catch (err) {
   console.error('[Yunx] 启动失败', err);
   const pageEl = document.getElementById('page');

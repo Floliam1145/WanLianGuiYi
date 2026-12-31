@@ -37,13 +37,9 @@ const SETTINGS = (() => {
     section: null, // null = 一级页
     animate: null, // 'in' | 'out' | null（只在切换时播一次）
     engine: { aria2: null, gopeed: null },
+    engineStatusBox: null,
+    engineProgressText: '',
     busy: {},
-    threads: 8,
-    saveDir: '',
-    mirrorPrefix: '',
-    githubToken: '',
-    themeColor: '#6750A4',
-    theme: 'dark',
   };
 
   /* ---------------- 小工具 ---------------- */
@@ -73,18 +69,64 @@ const SETTINGS = (() => {
   function settings() {
     return state.settings || {};
   }
-  /** 绑定文本设置：input 防抖实时保存（400ms）+ blur 兜底，避免"输入后切页/关窗就丢失" */
-  function bindTextSetting(input, key, transform) {
-    const save = () => setSetting(key, transform(input.value));
-    let timer = 0;
-    input.addEventListener('input', () => {
-      clearTimeout(timer);
-      timer = window.setTimeout(save, 400);
-    });
-    input.addEventListener('blur', () => {
-      clearTimeout(timer);
-      save();
-    });
+  function createSaveStatus() {
+    const s = el('span', 'hint save-status', '');
+    s.style.flex = 'none';
+    s.style.minWidth = '3.5em';
+    s.style.color = 'var(--success)';
+    s.style.opacity = '0';
+    s.style.transition = 'opacity .3s ease';
+    return s;
+  }
+  /** 绑定文本设置：仅在 blur/change 且值相对上次已保存值真的变化时才保存；成功后行尾短暂提示「已保存」。返回 save() 供外部触发。 */
+  function bindTextSetting(input, key, transform, statusEl) {
+    const norm = (v) => {
+      const s = v == null ? '' : String(v);
+      return transform ? transform(s) : s;
+    };
+    let lastSaved = norm(settings()[key] ?? '');
+    let seq = 0;
+    let appliedSeq = 0;
+    let pending = null;
+    let fadeTimer = 0;
+    let clearTimer = 0;
+    const showSaved = () => {
+      if (!statusEl) return;
+      clearTimeout(fadeTimer);
+      clearTimeout(clearTimer);
+      statusEl.textContent = '已保存';
+      statusEl.style.opacity = '1';
+      fadeTimer = window.setTimeout(() => {
+        statusEl.style.opacity = '0';
+      }, 1500);
+      clearTimer = window.setTimeout(() => {
+        statusEl.textContent = '';
+      }, 1850);
+    };
+    const save = async () => {
+      const next = norm(input.value);
+      if (next === lastSaved) return true;
+      if (pending && pending.value === next) return pending.promise;
+      const mySeq = ++seq;
+      const promise = (async () => {
+        const ok = await setSetting(key, next);
+        if (ok && mySeq >= appliedSeq) {
+          appliedSeq = mySeq;
+          lastSaved = next;
+          showSaved();
+        }
+        return ok;
+      })();
+      pending = { value: next, promise };
+      try {
+        return await promise;
+      } finally {
+        if (pending && pending.promise === promise) pending = null;
+      }
+    };
+    input.addEventListener('blur', () => { save(); });
+    input.addEventListener('change', () => { save(); });
+    return save;
   }
 
   function sectionLabel(text) {
@@ -99,11 +141,24 @@ const SETTINGS = (() => {
   function segmented(options, initial, onChange) {
     const box = el('div', 'segmented');
     let current = initial;
+    const syncActive = () => [...box.children].forEach((c, i) => c.classList.toggle('seg-active', options[i].value === current));
     options.forEach((opt) => {
-      const b = button(opt.label, 'seg' + (opt.value === current ? ' seg-active' : ''), () => {
+      const b = button(opt.label, 'seg' + (opt.value === current ? ' seg-active' : ''), async () => {
+        if (opt.value === current) return;
+        const prev = current;
         current = opt.value;
-        [...box.children].forEach((c, i) => c.classList.toggle('seg-active', options[i].value === current));
-        onChange(opt.value);
+        syncActive();
+        if (!onChange) return;
+        try {
+          const ok = await onChange(opt.value);
+          if (ok === false) {
+            current = prev;
+            syncActive();
+          }
+        } catch (_) {
+          current = prev;
+          syncActive();
+        }
       });
       box.append(b);
     });
@@ -111,12 +166,27 @@ const SETTINGS = (() => {
   }
   function colorPicker(options, initial, onChange) {
     const box = el('div', 'chips');
+    let current = initial;
+    const syncActive = () => [...box.children].forEach((c, i) => {
+      c.classList.toggle('swatch-active', options[i].hex.toLowerCase() === String(current).toLowerCase());
+    });
     options.forEach((opt) => {
-      const swatch = button('', 'swatch' + (opt.hex.toLowerCase() === String(initial).toLowerCase() ? ' swatch-active' : ''), () => {
-        [...box.children].forEach((c, i) => {
-          c.classList.toggle('swatch-active', options[i].hex.toLowerCase() === opt.hex.toLowerCase());
-        });
-        onChange(opt.hex);
+      const swatch = button('', 'swatch' + (opt.hex.toLowerCase() === String(initial).toLowerCase() ? ' swatch-active' : ''), async () => {
+        if (opt.hex.toLowerCase() === String(current).toLowerCase()) return;
+        const prev = current;
+        current = opt.hex;
+        syncActive();
+        if (!onChange) return;
+        try {
+          const ok = await onChange(opt.hex);
+          if (ok === false) {
+            current = prev;
+            syncActive();
+          }
+        } catch (_) {
+          current = prev;
+          syncActive();
+        }
       });
       swatch.style.background = opt.hex;
       swatch.title = opt.name;
@@ -130,6 +200,8 @@ const SETTINGS = (() => {
       const updated = await window.Yunx.setSetting(key, value);
       if (updated && typeof updated === 'object') {
         state.settings = { ...(state.settings || {}), ...updated };
+      } else if (state.settings && typeof state.settings === 'object') {
+        state.settings[key] = value;
       }
       return true;
     } catch (err) {
@@ -139,41 +211,103 @@ const SETTINGS = (() => {
   }
 
   /* ---------------- 引擎 ---------------- */
+  let engineLoadSeq = 0;
   async function loadEngines() {
+    const seq = ++engineLoadSeq;
     try {
       const st = await invoke('engine_status');
+      if (seq !== engineLoadSeq) return;
       view.engine = st || {};
     } catch (_) {
+      if (seq !== engineLoadSeq) return;
       view.engine = {};
     }
-    render();
+    patchEngineArea();
   }
 
-  /** 引擎包下载进度行（「一键准备」时显示：已下载 / 总大小 / 百分比） */
-  function showEngineProgress(engine, downloaded, total) {
-    let line = document.getElementById('engine-progress-line');
-    if (!line) {
-      line = el('div', 'hint');
-      line.id = 'engine-progress-line';
-      const host = view.host && view.host.isConnected ? view.host : document.getElementById('page');
-      if (host) host.append(line);
+  function isEngineBusy(engine) {
+    return Object.keys(view.busy).some((k) => k.startsWith(engine + ':') && view.busy[k]);
+  }
+
+  /** 只重绘引擎状态卡片内的状态行与操作按钮（不触碰引擎分段、线程滑块、文本输入框） */
+  function patchEngineArea() {
+    const box = (view.engineStatusBox && view.engineStatusBox.isConnected)
+      ? view.engineStatusBox
+      : document.getElementById('engine-status-box');
+    if (!box || !box.isConnected) return;
+    if (view.host && view.host.isConnected && !view.host.contains(box)) return;
+    const current = String(settings().engine || 'builtin');
+    const nodes = [];
+    if (current !== 'builtin') {
+      const st = (view.engine && view.engine[current]) || {};
+      const engineBusy = isEngineBusy(current);
+      const stateText = !st.installed ? '未安装' : st.running ? '运行中' : '已安装';
+      const row = el('div', 'row-between');
+      const info = el('div', 'row');
+      info.append(el('span', st.installed ? 'badge badge-ok' : 'badge', stateText));
+      if (st.installed) info.append(el('span', 'list-row-sub', 'v' + (st.version || '?')));
+      if (st.path) {
+        const pathEl = el('span', 'list-row-sub engine-path-inline', st.path);
+        pathEl.title = st.path;
+        info.append(pathEl);
+      }
+      row.append(info);
+      const btns = el('div', 'row');
+      const prepareBusy = !!view.busy[current + ':prepare'];
+      if (!st.installed) {
+        const b = button(prepareBusy ? '准备中…' : '一键准备', 'btn btn-sm', () => engineAction(current, 'prepare'));
+        b.disabled = engineBusy;
+        btns.append(b);
+      } else {
+        const startBusy = !!view.busy[current + ':start'];
+        const stopBusy = !!view.busy[current + ':stop'];
+        const toggleLabel = stopBusy ? '停止中…' : startBusy ? '启动中…' : st.running ? '停止' : '启动';
+        const toggleBtn = button(toggleLabel, 'btn btn-sm btn-outline', () => engineAction(current, st.running ? 'stop' : 'start'));
+        toggleBtn.disabled = engineBusy;
+        const updateBtn = button(prepareBusy ? '检查中…' : '检查更新', 'btn btn-sm btn-ghost', () => engineAction(current, 'prepare'));
+        updateBtn.disabled = engineBusy;
+        btns.append(toggleBtn, updateBtn);
+      }
+      row.append(btns);
+      nodes.push(row);
     }
-    if (!line) return;
+    if (view.engineProgressText) {
+      const line = el('div', 'hint', view.engineProgressText);
+      line.id = 'engine-progress-line';
+      nodes.push(line);
+    }
+    box.replaceChildren(...nodes);
+    box.hidden = nodes.length === 0;
+  }
+
+  /** 引擎包下载进度行（「一键准备」时显示：已下载 / 总大小 / 百分比），放在引擎操作按钮行之后 */
+  function showEngineProgress(engine, downloaded, total) {
     const mb = (n) => (Number(n || 0) / 1048576).toFixed(1) + ' MB';
     const d = Number(downloaded || 0);
     const t = Number(total || 0);
-    line.textContent = engine + ' 下载中… ' + mb(d) + (t > 0 ? ' / ' + mb(t) + ' (' + ((d * 100) / t).toFixed(1) + '%)' : '');
+    view.engineProgressText = engine + ' 下载中… ' + mb(d) + (t > 0 ? ' / ' + mb(t) + ' (' + ((d * 100) / t).toFixed(1) + '%)' : '');
+    const box = (view.engineStatusBox && view.engineStatusBox.isConnected)
+      ? view.engineStatusBox
+      : document.getElementById('engine-status-box');
+    const line = box && box.isConnected ? box.querySelector('#engine-progress-line') : null;
+    if (line && box.lastElementChild === line) {
+      line.textContent = view.engineProgressText;
+      box.hidden = false;
+    } else {
+      patchEngineArea();
+    }
   }
   function clearEngineProgress() {
+    view.engineProgressText = '';
     const line = document.getElementById('engine-progress-line');
     if (line) line.remove();
   }
 
   async function engineAction(engine, action) {
     const key = engine + ':' + action;
-    if (view.busy[key]) return;
+    if (isEngineBusy(engine)) return;
     view.busy[key] = true;
-    render();
+    patchEngineArea();
     let stopEngineProgress = null;
     try {
       if (action === 'prepare') {
@@ -200,20 +334,164 @@ const SETTINGS = (() => {
       try { if (stopEngineProgress) stopEngineProgress(); } catch (_) {}
       clearEngineProgress();
       view.busy[key] = false;
+      patchEngineArea();
       await loadEngines();
     }
+  }
+
+  /* ---------------- 线程数 ---------------- */
+  function renderThreadSection(box) {
+    if (!box) return;
+    const engineNow = String(settings().engine || 'builtin');
+    const threadKey = engineNow === 'aria2' ? 'threads_aria2' : engineNow === 'gopeed' ? 'threads_gopeed' : 'threads_builtin';
+    const ENGINE_NAME = { builtin: '内置分片', aria2: 'Aria2', gopeed: 'Gopeed' };
+    // 档位：滑块的每一格就是一个线程数档位（2 的幂）；Gopeed 后端实际上限 256，Aria2 上限 16，内置维持原上限
+    const LEVELS = engineNow === 'aria2'
+      ? [1, 2, 4, 8, 16]
+      : engineNow === 'gopeed'
+        ? [1, 2, 4, 8, 16, 32, 64, 128, 256]
+        : [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
+    const MAX_THREADS = LEVELS[LEVELS.length - 1];
+    const nearestLevel = (n) => {
+      let best = LEVELS[0];
+      for (const l of LEVELS) if (Math.abs(Math.log2(l) - Math.log2(n)) < Math.abs(Math.log2(best) - Math.log2(n))) best = l;
+      return best;
+    };
+    const clampThreads = (n) => Math.max(1, Math.min(MAX_THREADS, Math.round(n)));
+    const savedThreads = () => {
+      const raw = Number(settings()[threadKey]);
+      const fallback = engineNow === 'builtin' ? 8 : 16;
+      return clampThreads(Number.isFinite(raw) && raw > 0 ? raw : fallback);
+    };
+    let threadVal = savedThreads();
+    let savingThreads = false;
+
+    const titleEl = sectionLabel('');
+    titleEl.replaceChildren(el('span', null, '线程数'), document.createTextNode(' ('), el('span', null, ENGINE_NAME[engineNow]), document.createTextNode(')'));
+    const threadRow = el('div', 'thread-row');
+    threadRow.append(el('span', 'hint', '少'));
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = '0';
+    slider.max = String(LEVELS.length - 1);
+    slider.step = '1';
+    slider.className = 'thread-slider';
+    const numInput = document.createElement('input');
+    numInput.type = 'number';
+    numInput.min = '1';
+    numInput.max = String(MAX_THREADS);
+    numInput.className = 'input thread-num';
+    threadRow.append(slider, el('span', 'hint', '多'), numInput, el('span', 'hint', '线程'));
+    const updateFill = (idx) => slider.style.setProperty('--fill', ((idx / Math.max(1, LEVELS.length - 1)) * 100).toFixed(1) + '%');
+    const idxOfValue = (v) => {
+      const i = LEVELS.indexOf(nearestLevel(Math.max(1, v)));
+      return i >= 0 ? i : 0;
+    };
+    const preset = el('div', 'chips');
+    preset.id = 'thread-presets';
+    const presets = engineNow === 'aria2' ? [2, 4, 8, 16] : engineNow === 'gopeed' ? [8, 16, 64, 128, 256] : [8, 16, 64, 256, 1024];
+    const highlightPresets = () => {
+      [...preset.children].forEach((c) => c.classList.toggle('chip-primary', Number(c.dataset.n) === threadVal));
+    };
+    const syncFromIndex = (idx) => {
+      const i = Math.max(0, Math.min(LEVELS.length - 1, Math.round(idx)));
+      threadVal = LEVELS[i];
+      numInput.value = String(threadVal);
+      slider.value = String(i);
+      updateFill(i);
+      highlightPresets();
+    };
+    const syncExact = (n) => {
+      threadVal = clampThreads(n);
+      numInput.value = String(threadVal);
+      const i = idxOfValue(threadVal);
+      slider.value = String(i);
+      updateFill(i);
+      highlightPresets();
+    };
+    const threadsDirtyRef = { dirty: false };
+    const saveThreads = async () => {
+      if (savingThreads) {
+        // 保存期间又改了值：登记脏标记，本轮结束后补存最新值，避免界面显示与落盘不一致
+        threadsDirtyRef.dirty = true;
+        return false;
+      }
+      const nextStr = String(threadVal);
+      if (String(settings()[threadKey] ?? '') === nextStr) return true;
+      savingThreads = true;
+      threadsDirtyRef.dirty = false;
+      let ok = false;
+      try {
+        ok = await setSetting(threadKey, String(threadVal));
+        if (!ok && !threadsDirtyRef.dirty) syncExact(savedThreads());
+        return ok;
+      } finally {
+        savingThreads = false;
+        // 仅在本次保存成功且期间有新修改时补存最新值；失败且脏时保留用户当前输入，不自动重试死循环
+        if (ok && threadsDirtyRef.dirty && box.isConnected) {
+          threadsDirtyRef.dirty = false;
+          saveThreads();
+        }
+      }
+    };
+    presets.forEach((n) => {
+      const b = button(String(n), 'chip chip-outline', () => {
+        syncFromIndex(idxOfValue(n));
+        saveThreads();
+      });
+      b.dataset.n = String(n);
+      preset.append(b);
+    });
+    slider.addEventListener('input', () => syncFromIndex(Number(slider.value)));
+    slider.addEventListener('change', () => { saveThreads(); });
+    numInput.addEventListener('change', () => {
+      const parsed = parseInt(numInput.value, 10);
+      if (!Number.isFinite(parsed) || Number.isNaN(parsed)) {
+        numInput.value = String(threadVal);
+        return;
+      }
+      syncExact(parsed);
+      saveThreads();
+    });
+    syncExact(threadVal);
+    const hintText = engineNow === 'aria2'
+      ? 'Aria2 单服务器最多 16 连接；建议 8~16。'
+      : engineNow === 'gopeed'
+        ? 'Gopeed 单任务上限 256 线程，过大值收益有限。'
+        : '滑块按对数刻度（每拖一格翻倍），也可直接输入精确值；建议 8~64，超大值仅适合极大带宽。';
+    box.replaceChildren(titleEl, threadRow, preset, el('div', 'hint', hintText));
   }
 
   /* ---------------- 渲染 ---------------- */
   function render() {
     const host = view.host;
     if (!host || !host.isConnected) return;
+    const active = document.activeElement;
+    let savedFocus = null;
+    if (active && host.contains(active) && active.dataset && active.dataset.settingKey) {
+      savedFocus = {
+        key: active.dataset.settingKey,
+        value: active.value,
+        start: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+        end: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+      };
+    }
     host.replaceChildren();
 
     if (view.section) {
       renderSection(host, view.section);
     } else {
       renderIndex(host);
+    }
+    if (savedFocus) {
+      const nextInput = host.querySelector('[data-setting-key="' + savedFocus.key + '"]');
+      if (nextInput) {
+        nextInput.value = savedFocus.value;
+        nextInput.focus();
+        if (savedFocus.start != null && nextInput.setSelectionRange) {
+          try { nextInput.setSelectionRange(savedFocus.start, savedFocus.end); } catch (_) {}
+        }
+      }
     }
   }
 
@@ -286,12 +564,16 @@ const SETTINGS = (() => {
     if (sectionId === 'download') {
       // —— 引擎：一行三选一，选中项下方一行状态 + 操作 ——
       card.append(sectionLabel('下载引擎'));
-      const engineState = (id) => {
-        if (id === 'builtin') return '内置';
-        const st = view.engine[id] || {};
-        if (!st.installed) return '未安装';
-        return st.running ? '运行中' : '已安装';
+      const ENGINE_DESC = {
+        builtin: '内置分片引擎：Range 多线程 + 写后校验，服务器不支持 Range 时自动回退单流，无需部署。',
+        aria2: 'Aria2：独立多线程引擎（JSON-RPC 控制），多连接 + 断点续传，适合大文件。',
+        gopeed: 'Gopeed：现代下载库（REST API 控制），支持多协议，可作备用引擎。',
       };
+      const descHint = el('div', 'hint', ENGINE_DESC[String(settings().engine || 'builtin')] || ENGINE_DESC.builtin);
+      const engineStatusBox = el('div', 'stack');
+      engineStatusBox.id = 'engine-status-box';
+      engineStatusBox.hidden = true;
+      view.engineStatusBox = engineStatusBox;
       card.append(
         segmented(
           [
@@ -301,123 +583,38 @@ const SETTINGS = (() => {
           ],
           String(settings().engine || 'builtin'),
           async (v) => {
-            await setSetting('engine', v);
-            render();
+            if (!(await setSetting('engine', v))) return false;
+            const now = String(settings().engine || 'builtin');
+            descHint.textContent = ENGINE_DESC[now] || ENGINE_DESC.builtin;
+            renderThreadSection(threadBox);
+            patchEngineArea();
+            return true;
           }
         )
       );
-      const ENGINE_DESC = {
-        builtin: '内置分片引擎：Range 多线程 + 写后校验，服务器不支持 Range 时自动回退单流，无需部署。',
-        aria2: 'Aria2：独立多线程引擎（JSON-RPC 控制），多连接 + 断点续传，适合大文件。',
-        gopeed: 'Gopeed：现代下载库（REST API 控制），支持多协议，可作备用引擎。',
-      };
-      const current = String(settings().engine || 'builtin');
-      card.append(el('div', 'hint', ENGINE_DESC[current]));
-      if (current === 'builtin') {
-        // 内置引擎无需部署，不显示额外状态行
-      } else {
-        const st = view.engine[current] || {};
-        const busyKey = current + ':prepare';
-        const row = el('div', 'row-between');
-        const info = el('div', 'row');
-        info.append(el('span', st.installed ? 'badge badge-ok' : 'badge', engineState(current)));
-        if (st.installed) info.append(el('span', 'list-row-sub', 'v' + (st.version || '?')));
-        if (st.path) {
-          const pathEl = el('span', 'list-row-sub engine-path-inline', st.path);
-          pathEl.title = st.path;
-          info.append(pathEl);
-        }
-        row.append(info);
-        const btns = el('div', 'row');
-        if (!st.installed) {
-          const b = button(view.busy[busyKey] ? '准备中…' : '一键准备', 'btn btn-sm', () => engineAction(current, 'prepare'));
-          if (view.busy[busyKey]) b.disabled = true;
-          btns.append(b);
-        } else {
-          btns.append(button(st.running ? '停止' : '启动', 'btn btn-sm btn-outline', () => engineAction(current, st.running ? 'stop' : 'start')));
-          btns.append(button(view.busy[busyKey] ? '更新中…' : '检查更新', 'btn btn-sm btn-ghost', () => engineAction(current, 'prepare')));
-        }
-        row.append(btns);
-        card.append(row);
-      }
+      card.append(descHint);
+      card.append(engineStatusBox);
+      patchEngineArea();
 
       card.append(el('div', 'divider'));
-      // —— 线程数：三个引擎各自独立（滑动条范围随引擎）——
-      const engineNow = String(settings().engine || 'builtin');
-      const threadKey = engineNow === 'aria2' ? 'threads_aria2' : engineNow === 'gopeed' ? 'threads_gopeed' : 'threads_builtin';
-      const ENGINE_NAME = { builtin: '内置分片', aria2: 'Aria2', gopeed: 'Gopeed' };
-      card.append(sectionLabel('线程数（' + ENGINE_NAME[engineNow] + '）'));
-      // 档位：滑块的每一格就是一个线程数档位（2 的幂）
-      const LEVELS = engineNow === 'aria2' ? [1, 2, 4, 8, 16] : [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
-      const MAX_THREADS = LEVELS[LEVELS.length - 1];
-      const nearestLevel = (n) => {
-        let best = LEVELS[0];
-        for (const l of LEVELS) if (Math.abs(Math.log2(l) - Math.log2(n)) < Math.abs(Math.log2(best) - Math.log2(n))) best = l;
-        return best;
-      };
-      let threadVal = nearestLevel(Math.max(1, Math.min(MAX_THREADS, Number(settings()[threadKey] || (engineNow === 'builtin' ? 8 : 16)))));
-      const threadRow = el('div', 'thread-row');
-      threadRow.append(el('span', 'hint', '少'));
-      const slider = document.createElement('input');
-      slider.type = 'range';
-      slider.min = '0';
-      slider.max = String(LEVELS.length - 1);
-      slider.step = '1';
-      slider.className = 'thread-slider';
-      const numInput = document.createElement('input');
-      numInput.type = 'number';
-      numInput.min = '1';
-      numInput.max = String(MAX_THREADS);
-      numInput.className = 'input thread-num';
-      threadRow.append(slider, el('span', 'hint', '多'), numInput, el('span', 'hint', '线程'));
-      const updateFill = (idx) => slider.style.setProperty('--fill', ((idx / Math.max(1, LEVELS.length - 1)) * 100).toFixed(1) + '%');
-      const idxOfValue = (v) => {
-        const i = LEVELS.indexOf(nearestLevel(v));
-        return i >= 0 ? i : 0;
-      };
-      const syncFromIndex = (idx) => {
-        const i = Math.max(0, Math.min(LEVELS.length - 1, Math.round(idx)));
-        threadVal = LEVELS[i];
-        numInput.value = String(threadVal);
-        slider.value = String(i);
-        updateFill(i);
-        const presetEl = document.getElementById('thread-presets');
-        if (presetEl) {
-          [...presetEl.children].forEach((c) => c.classList.toggle('chip-primary', Number(c.dataset.n) === threadVal));
-        }
-      };
-      slider.addEventListener('input', () => syncFromIndex(Number(slider.value)));
-      slider.addEventListener('change', () => setSetting(threadKey, String(threadVal)));
-      numInput.addEventListener('change', () => {
-        threadVal = nearestLevel(Math.max(1, Math.min(MAX_THREADS, Math.round(Number(numInput.value) || 1))));
-        syncFromIndex(idxOfValue(threadVal));
-        setSetting(threadKey, String(threadVal));
-      });
-      syncFromIndex(idxOfValue(threadVal));
-      card.append(threadRow);
-      const preset = el('div', 'chips');
-      preset.id = 'thread-presets';
-      const presets = engineNow === 'aria2' ? [2, 4, 8, 16] : [8, 16, 64, 256, 1024];
-      presets.forEach((n) => {
-        const b = button(String(n), 'chip chip-outline', () => {
-          syncFromIndex(idxOfValue(n));
-          setSetting(threadKey, String(threadVal));
-        });
-        b.dataset.n = String(n);
-        preset.append(b);
-      });
-      [...preset.children].forEach((c) => c.classList.toggle('chip-primary', Number(c.dataset.n) === threadVal));
-      card.append(preset);
-      card.append(el('div', 'hint', engineNow === 'aria2' ? 'Aria2 单服务器最多 16 连接；建议 8~16。' : engineNow === 'gopeed' ? 'Gopeed 建议 8~64；过大值收益有限。' : '滑块按对数刻度（每拖一格翻倍），也可直接输入精确值；建议 8~64，超大值仅适合极大带宽。'));
+      // —— 线程数：三个引擎各自独立（滑动条范围随引擎），切换引擎只局部重绘本区域 ——
+      const threadBox = el('div', 'stack');
+      renderThreadSection(threadBox);
+      card.append(threadBox);
 
       card.append(el('div', 'divider'));
       // —— 保存目录 ——
       card.append(sectionLabel('保存目录'));
       const dirRow = el('div', 'row');
       const dirInput = el('input', 'input');
-      dirInput.placeholder = '留空使用系统临时目录';
-      dirInput.value = String(view.saveDir || settings().save_dir || '');
-      bindTextSetting(dirInput, 'save_dir', (v) => v.trim());
+      dirInput.dataset.settingKey = 'save_dir';
+      dirInput.style.flex = '1 1 auto';
+      dirInput.style.minWidth = '0';
+      dirInput.style.width = 'auto';
+      dirInput.placeholder = '留空使用系统下载目录';
+      dirInput.value = String(settings().save_dir ?? '');
+      const dirStatus = createSaveStatus();
+      const saveDirNow = bindTextSetting(dirInput, 'save_dir', (v) => v.trim(), dirStatus);
       const pickBtn = button('选择…', 'btn btn-sm btn-outline', async () => {
         try {
           let picked = null;
@@ -428,16 +625,17 @@ const SETTINGS = (() => {
           }
           if (picked) {
             dirInput.value = String(picked);
-            await setSetting('save_dir', String(picked));
-            toast('保存目录已更新', 'success');
+            const ok = await saveDirNow();
+            dirInput.value = String(settings().save_dir ?? '');
+            if (ok) toast('保存目录已更新', 'success');
           }
         } catch (err) {
           toast('选择目录失败：' + errText(err), 'error');
         }
       });
-      dirRow.append(dirInput, pickBtn);
+      dirRow.append(dirInput, pickBtn, dirStatus);
       card.append(dirRow);
-      card.append(el('div', 'hint', '留空则下载到系统临时目录。'));
+      card.append(el('div', 'hint', '留空则保存到系统下载目录（Downloads）。'));
 
       card.append(el('div', 'divider'));
       // —— 夸克免转存 ——
@@ -454,36 +652,60 @@ const SETTINGS = (() => {
         noSaveToggle.setAttribute('aria-checked', on ? 'true' : 'false');
       };
       let noSaveOn = String(settings().quark_no_save_download || 'false') === 'true';
+      let noSaveSaving = false;
       syncNoSave(noSaveOn);
       noSaveToggle.addEventListener('click', async () => {
-        noSaveOn = !noSaveOn;
-        syncNoSave(noSaveOn);
-        await setSetting('quark_no_save_download', noSaveOn ? 'true' : 'false');
+        if (noSaveSaving) return;
+        const next = !noSaveOn;
+        noSaveSaving = true;
+        noSaveToggle.disabled = true;
+        try {
+          const ok = await setSetting('quark_no_save_download', next ? 'true' : 'false');
+          if (ok) {
+            noSaveOn = next;
+            syncNoSave(noSaveOn);
+          }
+        } finally {
+          noSaveSaving = false;
+          noSaveToggle.disabled = false;
+        }
       });
       noSaveRow.append(noSaveToggle);
       card.append(noSaveRow);
     } else if (sectionId === 'network') {
       card.append(sectionLabel('GitHub 镜像前缀'));
+      const mirrorRow = el('div', 'row');
       const mirror = el('input', 'input');
+      mirror.dataset.settingKey = 'mirror_prefix';
+      mirror.style.flex = '1 1 auto';
+      mirror.style.minWidth = '0';
+      mirror.style.width = 'auto';
       mirror.placeholder = '留空使用内置镜像（https://cdn.gh-proxy.org/）';
-      mirror.value = String(view.mirrorPrefix || settings().mirror_prefix || '');
-      bindTextSetting(mirror, 'mirror_prefix', (v) => v.trim());
-      card.append(mirror);
+      mirror.value = String(settings().mirror_prefix ?? '');
+      const mirrorStatus = createSaveStatus();
+      bindTextSetting(mirror, 'mirror_prefix', (v) => v.trim(), mirrorStatus);
+      mirrorRow.append(mirror, mirrorStatus);
+      card.append(mirrorRow);
       card.append(el('div', 'hint', '用于更新检查/引擎下载直连失败时的兜底加速。'));
       card.append(el('div', 'divider'));
       card.append(sectionLabel('GitHub Token'));
+      const tokenRow = el('div', 'row');
       const token = el('input', 'input');
       token.type = 'password';
+      token.dataset.settingKey = 'github_token';
+      token.style.flex = '1 1 auto';
+      token.style.minWidth = '0';
+      token.style.width = 'auto';
       token.placeholder = '可选：填写后提高 GitHub API 限额（60 → 5000 次/小时）';
-      token.value = String(view.githubToken || settings().github_token || '');
-      bindTextSetting(token, 'github_token', (v) => v.trim());
-      card.append(token);
+      token.value = String(settings().github_token ?? '');
+      const tokenStatus = createSaveStatus();
+      bindTextSetting(token, 'github_token', (v) => v.trim(), tokenStatus);
+      tokenRow.append(token, tokenStatus);
+      card.append(tokenRow);
     } else if (sectionId === 'appearance') {
       card.append(sectionLabel('主题色'));
       card.append(
-        colorPicker(THEME_COLORS, view.themeColor || settings().theme_color || '#6750A4', (hex) => {
-          setSetting('theme_color', hex);
-        })
+        colorPicker(THEME_COLORS, settings().theme_color || '#6750A4', (hex) => setSetting('theme_color', hex))
       );
       card.append(el('div', 'divider'));
       card.append(sectionLabel('深浅模式'));
@@ -509,9 +731,15 @@ const SETTINGS = (() => {
           ],
           String(settings().language || 'auto'),
           async (v) => {
-            await setSetting('language', v);
+            const ok = await setSetting('language', v);
+            if (!ok) return false;
+            try {
+              sessionStorage.setItem('yunx.resumePage', 'settings');
+              if (view.section) sessionStorage.setItem('yunx.settingsSection', String(view.section));
+            } catch (_) {}
             // 切换语言后重新加载界面（DOM 翻译按新语言重新应用）
             window.location.reload();
+            return true;
           }
         )
       );
@@ -532,16 +760,18 @@ const SETTINGS = (() => {
   /* ---------------- 页面入口 ---------------- */
   function renderSettings(host) {
     view.host = host;
-    // 同步一次设置缓存
-    const s = settings();
-    view.themeColor = s.theme_color;
-    view.theme = s.theme;
-    view.threads = s.threads;
-    view.saveDir = s.save_dir;
-    view.mirrorPrefix = s.mirror_prefix;
-    view.githubToken = s.github_token;
+    try {
+      const savedSection = sessionStorage.getItem('yunx.settingsSection');
+      if (savedSection) {
+        sessionStorage.removeItem('yunx.settingsSection');
+        if (SECTIONS.some((s) => s.id === savedSection && s.id !== 'about')) {
+          view.section = savedSection;
+          view.animate = null;
+        }
+      }
+    } catch (_) {}
     render();
-    if (!view.engine || (!view.engine.aria2 && !view.engine.gopeed)) loadEngines();
+    loadEngines();
   }
 
   router.register('settings', renderSettings);

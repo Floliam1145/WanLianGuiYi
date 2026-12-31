@@ -133,11 +133,11 @@ impl Settings {
         sanitize_window_size(self.window_width, self.window_height)
     }
 
-    /// 按键设置值（字符串），落盘并返回更新后的设置。
-    pub fn set_key(&mut self, key: &str, value: &str) -> Settings {
+    /// 按键设置值（字符串），落盘并返回更新后的设置（写盘失败返回 Err，不谎报保存成功）。
+    pub fn set_key(&mut self, key: &str, value: &str) -> Result<Settings> {
         self.set_key_value(key, value);
-        let _ = self.save();
-        self.clone()
+        self.save()?;
+        Ok(self.clone())
     }
 
     /// 仅更新内存字段（不读写磁盘）：保证返回值与 `save()` 落盘的清洗结果一致。
@@ -177,7 +177,7 @@ impl Settings {
             }
             "threads_gopeed" => {
                 if let Ok(v) = value.parse::<u32>() {
-                    self.threads_gopeed = v.clamp(1, 16384);
+                    self.threads_gopeed = v.clamp(1, 256);
                 }
             }
             "language" => {

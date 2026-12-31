@@ -16,6 +16,7 @@
 
   /* 品牌色（Material 3 紫） */
   --primary: #6750A4;
+  --primary-text: #D0BCFF;
   --primary-hover: #7C66B8;
   --on-primary: #FFFFFF;
   --primary-container: #332B4B;
@@ -136,7 +137,7 @@ p {
 }
 
 a {
-  color: var(--primary);
+  color: var(--primary-text);
   text-decoration: none;
 }
 
@@ -413,7 +414,7 @@ button:focus:not(:focus-visible) {
 }
 
 .link {
-  color: var(--primary);
+  color: var(--primary-text);
   cursor: pointer;
 }
 
@@ -500,7 +501,7 @@ button:focus:not(:focus-visible) {
 .btn.is-busy:disabled {
   opacity: 1;
   background: var(--primary-soft);
-  color: var(--primary);
+  color: var(--primary-text);
 }
 
 .btn-block {
@@ -509,7 +510,7 @@ button:focus:not(:focus-visible) {
 
 .btn-ghost {
   background: transparent;
-  color: var(--primary);
+  color: var(--primary-text);
 }
 
 .btn-ghost:hover:not(:disabled) {
@@ -524,8 +525,8 @@ button:focus:not(:focus-visible) {
 
 .btn-outline:hover:not(:disabled) {
   background: var(--primary-soft);
-  border-color: var(--primary);
-  color: var(--primary);
+  border-color: var(--primary-text);
+  color: var(--primary-text);
 }
 
 .btn-danger {
@@ -643,7 +644,7 @@ button:focus:not(:focus-visible) {
 .input:focus,
 .textarea:focus,
 .select:focus {
-  border-color: var(--primary);
+  border-color: var(--primary-text);
   box-shadow: 0 0 0 3px var(--primary-soft);
 }
 
@@ -687,7 +688,7 @@ button:focus:not(:focus-visible) {
 }
 
 .switch input:checked + .track {
-  border-color: var(--primary);
+  border-color: var(--primary-text);
   background: var(--primary);
 }
 
@@ -718,7 +719,7 @@ button:focus:not(:focus-visible) {
 
 .chip-primary {
   background: var(--primary-soft);
-  color: var(--primary);
+  color: var(--primary-text);
 }
 
 .badge {
@@ -737,7 +738,7 @@ button:focus:not(:focus-visible) {
 
 .badge.is-running {
   background: var(--primary-soft);
-  color: var(--primary);
+  color: var(--primary-text);
 }
 
 .badge.is-running::before {
@@ -942,7 +943,7 @@ button:focus:not(:focus-visible) {
   width: 14px;
   height: 14px;
   border: 2px solid var(--outline);
-  border-top-color: var(--primary);
+  border-top-color: var(--primary-text);
   border-radius: 50%;
   animation: spin 0.7s linear infinite;
 }
@@ -958,7 +959,7 @@ button:focus:not(:focus-visible) {
   position: fixed;
   left: 50%;
   bottom: 18px;
-  z-index: 80;
+  z-index: 1200;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -984,6 +985,8 @@ button:focus:not(:focus-visible) {
   animation: toast-in 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.2);
   pointer-events: auto;
   user-select: text;
+  max-height: 120px;
+  overflow-y: auto;
 }
 
 .toast.is-error {
@@ -1019,6 +1022,8 @@ button:focus:not(:focus-visible) {
 }
 
 .dialog-root {
+  position: relative;
+  z-index: 1000;
   display: none;
 }
 
@@ -1084,6 +1089,7 @@ button:focus:not(:focus-visible) {
 }
 
 .dialog-actions {
+  flex-wrap: wrap;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
@@ -1234,7 +1240,7 @@ button:focus:not(:focus-visible) {
   justify-content: center;
   border-radius: 10px;
   background: var(--primary-soft);
-  color: var(--primary);
+  color: var(--primary-text);
 }
 
 .file-icon.folder {
@@ -1405,7 +1411,7 @@ button:focus:not(:focus-visible) {
 /* ===== 二级菜单设置页 / 账号面板补充 ===== */
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chip-dim { opacity: .55; }
-.badge-ok { background: color-mix(in srgb, var(--primary) 22%, transparent); color: var(--primary); }
+.badge-ok { background: color-mix(in srgb, var(--primary) 22%, transparent); color: var(--primary-text); }
 .segmented { display: flex; gap: 6px; flex-wrap: wrap; }
 .seg { background: var(--surface2); color: var(--on); border: 1px solid var(--outline, #49454F);
   border-radius: 999px; padding: 6px 14px; font-size: 13px; cursor: pointer; }
@@ -1574,3 +1580,15 @@ button:focus:not(:focus-visible) {
   resize: none;
   overflow-y: auto;
 }
+
+/* UX 增强：路径点击打开所在位置、删除本地文件勾选项、行内/卡片文本可选中复制 */
+.task-name { user-select: text; }
+.task-path.is-clickable { cursor: pointer; }
+.task-path.is-clickable:hover { color: var(--primary-text); }
+.task-remove-check { display: flex; align-items: center; gap: 8px; cursor: pointer; margin: 10px 0 6px; }
+.task-remove-check input { width: 15px; height: 15px; margin: 0; accent-color: var(--primary); flex: none; }
+.task-remove-check input:disabled + span { opacity: .55; cursor: default; }
+.task-remove-path { word-break: break-all; font-size: 11.5px; }
+.link-save-dir .mono { word-break: break-all; user-select: text; }
+.link-nosave-tag { margin-left: 6px; }
+.dl-sec-count { opacity: .85; }

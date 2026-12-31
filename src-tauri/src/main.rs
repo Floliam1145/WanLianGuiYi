@@ -41,7 +41,7 @@ fn open_data_dir() {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("yunx-rs");
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    let _ = yunx_core::shellopen::open_folder(&dir);
 }
 
 /// 选择目录（前端 dialog 插件不可用时的后端兜底：用 PowerShell 目录选择框，阻塞）。
@@ -153,6 +153,7 @@ async fn pan_prepare_link(
                 "url": url,
                 "platform": platform,
                 "noSave": false,
+                "headers": download_headers(&platform, &cookie),
             })),
             Err(e) => Err(serde_json::json!({
                 "message": format!("{e}"),
@@ -167,7 +168,7 @@ async fn pan_prepare_link(
                 .map_err(|e| {
                     serde_json::json!({
                         "message": format!("{e:#}"),
-                        "canRetryNoSave": is_quark && no_save_setting,
+                        "canRetryNoSave": false,
                     })
                     .to_string()
                 })?;
@@ -177,6 +178,7 @@ async fn pan_prepare_link(
             "url": url,
             "platform": platform,
             "noSave": is_quark && (force_no_save || no_save_setting),
+            "headers": download_headers(&platform, &cookie),
         }))
     }
 }
@@ -412,28 +414,44 @@ async fn task_add(
 }
 
 #[tauri::command]
-fn task_pause(mgr: tauri::State<'_, yunx_core::tasks::TaskManager>, id: u64) {
-    mgr.pause(id);
+fn task_pause(mgr: tauri::State<'_, yunx_core::tasks::TaskManager>, id: u64) -> Result<(), String> {
+    if mgr.pause(id) { Ok(()) } else { Err("任务状态已变化，暂停未生效".into()) }
 }
 
 #[tauri::command]
-fn task_resume(mgr: tauri::State<'_, yunx_core::tasks::TaskManager>, id: u64) {
-    mgr.resume(id);
+fn task_resume(mgr: tauri::State<'_, yunx_core::tasks::TaskManager>, id: u64) -> Result<(), String> {
+    if mgr.resume(id) { Ok(()) } else { Err("任务状态已变化，无法重新开始".into()) }
 }
 
 #[tauri::command]
-fn task_cancel(mgr: tauri::State<'_, yunx_core::tasks::TaskManager>, id: u64) {
-    mgr.cancel(id);
+fn task_cancel(mgr: tauri::State<'_, yunx_core::tasks::TaskManager>, id: u64) -> Result<(), String> {
+    if mgr.cancel(id) { Ok(()) } else { Err("任务状态已变化，取消未生效".into()) }
 }
 
 #[tauri::command]
-fn task_remove(mgr: tauri::State<'_, yunx_core::tasks::TaskManager>, id: u64, delete_local: bool) {
-    mgr.remove(id, delete_local);
+fn task_remove(
+    mgr: tauri::State<'_, yunx_core::tasks::TaskManager>,
+    id: u64,
+    delete_local: bool,
+) -> Result<bool, String> {
+    mgr.remove(id, delete_local).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn task_retry(mgr: tauri::State<'_, yunx_core::tasks::TaskManager>, id: u64) {
-    mgr.retry(id);
+fn task_retry(mgr: tauri::State<'_, yunx_core::tasks::TaskManager>, id: u64) -> Result<(), String> {
+    if mgr.retry(id) { Ok(()) } else { Err("当前状态不支持重试".into()) }
+}
+
+/// 打开文件所在位置（按注册表默认文件管理器：第三方用注册表命令打开所在目录，系统 explorer 自动选中文件）。
+#[tauri::command]
+fn task_open_location(
+    mgr: tauri::State<'_, yunx_core::tasks::TaskManager>,
+    id: u64,
+) -> Result<(), String> {
+    let (path, select_file) = mgr
+        .open_location_target(id)
+        .map_err(|e| format!("打开所在位置失败：{e}"))?;
+    yunx_core::shellopen::open_location(&path, select_file)
 }
 
 // ---------------- 云盘 ----------------
@@ -1543,14 +1561,27 @@ async fn engine_stop(engine: String) {
 
 #[tauri::command]
 fn settings_get() -> serde_json::Value {
-    serde_json::to_value(yunx_core::settings::Settings::load()).unwrap_or_default()
+    let s = yunx_core::settings::Settings::load();
+    let mut v = serde_json::to_value(&s).unwrap_or_default();
+    // 附带实际默认下载目录（只读展示用，不入库；避免前端把「留空」误解为临时目录）
+    let default_dir = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("Downloads"))
+        .unwrap_or_else(std::env::temp_dir);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert(
+            "effective_save_dir".into(),
+            serde_json::Value::String(default_dir.to_string_lossy().into_owned()),
+        );
+    }
+    v
 }
 
 #[tauri::command]
-fn settings_set(key: String, value: String) -> serde_json::Value {
+fn settings_set(key: String, value: String) -> Result<serde_json::Value, String> {
     let mut s = yunx_core::settings::Settings::load();
-    let updated = s.set_key(&key, &value);
-    serde_json::to_value(updated).unwrap_or_default()
+    let updated = s.set_key(&key, &value).map_err(|e| format!("{e}"))?;
+    serde_json::to_value(updated).map_err(|e| e.to_string())
 }
 
 // ---------------- 更新 / 系统 ----------------
@@ -2145,6 +2176,7 @@ fn main() {
             task_cancel,
             task_remove,
             task_retry,
+            task_open_location,
             cloud_platforms,
             cloud_list,
             cloud_download,

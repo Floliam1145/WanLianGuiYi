@@ -2,7 +2,7 @@
  * 账号页（对齐原版 CloudScreen 的两级结构，tab 名「账号」）：
  *   一级：网盘列表 —— 每张卡片显示登录状态与昵称；点卡片进入该网盘文件浏览
  *         （未登录则先打开登录窗口）；右上角「…」菜单：网页登录/重新登录、删除账号。
- *   二级：该网盘的文件浏览（← 返回网盘列表 / 面包屑 / 刷新 / 下载 / 删除 / 重命名）。
+ *   二级：该网盘的文件浏览（← 返回网盘列表 / 面包屑 / 刷新 / 下载 / 删除；天翼189 仅支持解析不开放个人盘浏览）。
  *
  * 依赖 app.js 全局能力：Yunx.invoke / router / ui.toast/dialog/prompt / state.settings / fmtSize
  */
@@ -223,6 +223,11 @@ const ACCOUNTS = (() => {
       else await startPasswordLogin(platform);
       return;
     }
+    // 天翼189 后端不支持个人盘目录列表，拦截入口避免进入必失败的浏览页
+    if (String(platform.id).toLowerCase() === 'pan189') {
+      toast('天翼189 暂不支持在个人盘内浏览文件，可通过解析页粘贴分享链接下载', 'info', 3600);
+      return;
+    }
     view.mode = 'browse';
     view.navAnim = 'in';
     view.selected = platform.id;
@@ -258,6 +263,7 @@ const ACCOUNTS = (() => {
     loadDir(currentDirToken());
   }
   function goRoot() {
+    view.search = '';
     view.stack = [];
     loadDir('0');
   }
@@ -287,7 +293,7 @@ const ACCOUNTS = (() => {
         headers: prepared.headers || [],
         saveDir: String(settings().save_dir || ''),
         engine: String(settings().engine || 'builtin'),
-        threads: Number(settings().threads || 8),
+        threads: window.Yunx.currentThreads ? window.Yunx.currentThreads() : Number(settings().threads || 8),
       });
       toast('已加入下载队列：' + name, 'success');
     } catch (err) {
@@ -301,6 +307,7 @@ const ACCOUNTS = (() => {
       title: '删除文件',
       body: '确定删除「' + name + '」？此操作不可恢复。',
       confirmText: '删除',
+      danger: true,
     });
     if (!ok) return;
     try {
@@ -334,9 +341,11 @@ const ACCOUNTS = (() => {
   /** 统一登录对话框：内部「密码登录 / 短信登录」页签（短信仅迅雷可用） */
   function loginDialog(platform) {
     return new Promise((resolve) => {
+      let settled = false; // 是否已关闭并 resolve（幂等守卫）
+      let cancelled = false; // 用户是否主动取消/关闭（取消后迟到的登录成功不弹 toast、不 resolve(true)）
       const overlay = el('div', 'dialog-overlay');
       const box = el('div', 'dialog');
-      box.append(el('div', 'dialog-title', (platform.label || platform.id) + ' 登录'));
+      { const title = el('div', 'dialog-title'); const t = el('span', null); t.append(el('span', null, String(platform.label || platform.id)), document.createTextNode(' '), el('span', null, '登录')); title.append(t); box.append(title); }
       const allowSms = String(platform.id).toLowerCase() === 'xunlei';
       const body = el('div', 'dialog-body stack');
 
@@ -374,11 +383,13 @@ const ACCOUNTS = (() => {
         sendBtn.textContent = '发送中…';
         try {
           const r = await invoke('account_sms_send', { platform: platform.id, mobile });
+          if (settled) return;
           pendingSms = { creditKey: String(r.creditKey || ''), token: String(r.token || ''), mobile };
           sendBtn.textContent = '已发送';
           err.hidden = true;
           smsInput.focus();
         } catch (e) {
+          if (settled) return;
           sendBtn.disabled = false;
           sendBtn.textContent = '重新发送';
           showErr(errText(e));
@@ -420,16 +431,33 @@ const ACCOUNTS = (() => {
 
       const actions = el('div', 'dialog-actions');
       const closeDialog = (value) => {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener('keydown', onKey);
         overlay.classList.add('dialog-leaving');
         window.setTimeout(() => {
           overlay.remove();
-          resolve(value);
         }, 180);
+        resolve(value);
+      };
+      const cancelDialog = () => {
+        if (settled) return;
+        cancelled = true;
+        closeDialog(false);
+      };
+      const onKey = (event) => {
+        // 冒泡阶段监听：上层公共确认框（捕获阶段 stopPropagation）按 Esc 不会连带关闭本弹窗；不拦截 Enter 等输入键
+        if (event.key === 'Escape' && !event.defaultPrevented) {
+          event.preventDefault();
+          event.stopPropagation();
+          cancelDialog();
+        }
       };
       const cancel = button('取消', 'btn btn-ghost', () => {
-        closeDialog(false);
+        cancelDialog();
       });
       const ok = button('登录', 'btn', async () => {
+        if (settled) return;
         err.hidden = true;
         ok.disabled = true;
         ok.textContent = '登录中…';
@@ -448,6 +476,11 @@ const ACCOUNTS = (() => {
               account,
               password,
             });
+            if (cancelled || settled) {
+              // 请求期间用户已取消：不弹成功提示、不重复 resolve，后端已落库则静默刷新账号列表
+              if (!result || result.status !== 'need_sms') loadPlatforms();
+              return;
+            }
             if (result && result.status === 'need_sms') {
               // 迅雷触发安全验证：自动切到短信页签
               switchMode('sms');
@@ -488,9 +521,14 @@ const ACCOUNTS = (() => {
             creditKey: pendingSms.creditKey,
             token: pendingSms.token,
           });
+          if (cancelled || settled) {
+            loadPlatforms();
+            return;
+          }
           closeDialog(true);
           toast((platform.label || platform.id) + ' 登录成功', 'success');
         } catch (e) {
+          if (settled) return;
           showErr(errText(e));
           ok.disabled = false;
           ok.textContent = mode === 'sms' ? '验证并登录' : '重试';
@@ -500,6 +538,7 @@ const ACCOUNTS = (() => {
       box.append(actions);
       overlay.append(box);
       document.body.append(overlay);
+      document.addEventListener('keydown', onKey);
       acc.focus();
       acc.addEventListener('keydown', (e) => { if (e.key === 'Enter') pwd.focus(); });
       pwd.addEventListener('keydown', (e) => { if (e.key === 'Enter') ok.click(); });
@@ -511,9 +550,11 @@ const ACCOUNTS = (() => {
   /** 手动填写 Cookie 对话框（网页登录异常时的保底方案） */
   function manualCookieDialog(platform) {
     return new Promise((resolve) => {
+      let settled = false;
+      let cancelled = false;
       const overlay = el('div', 'dialog-overlay');
       const box = el('div', 'dialog');
-      box.append(el('div', 'dialog-title', (platform.label || platform.id) + ' 手动填写 Cookie'));
+      { const title = el('div', 'dialog-title'); const t = el('span', null); t.append(el('span', null, String(platform.label || platform.id)), document.createTextNode(' '), el('span', null, '手动填写 Cookie')); title.append(t); box.append(title); }
       const body = el('div', 'dialog-body stack');
       body.append(
         el('div', 'hint', '在系统浏览器登录该网盘后，从开发者工具复制整段 Cookie 粘贴到这里。')
@@ -528,15 +569,31 @@ const ACCOUNTS = (() => {
       body.append(nickname, ta, err);
       box.append(body);
       const closeDialog = (value) => {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener('keydown', onKey);
         overlay.classList.add('dialog-leaving');
         window.setTimeout(() => {
           overlay.remove();
-          resolve(value);
         }, 180);
+        resolve(value);
+      };
+      const cancelDialog = () => {
+        if (settled) return;
+        cancelled = true;
+        closeDialog(false);
+      };
+      const onKey = (event) => {
+        if (event.key === 'Escape' && !event.defaultPrevented) {
+          event.preventDefault();
+          event.stopPropagation();
+          cancelDialog();
+        }
       };
       const actions = el('div', 'dialog-actions');
-      actions.append(button('取消', 'btn btn-ghost', () => closeDialog(false)));
+      actions.append(button('取消', 'btn btn-ghost', () => cancelDialog()));
       const ok = button('保存', 'btn', async () => {
+        if (settled) return;
         const cookie = ta.value.trim();
         if (!cookie) {
           err.hidden = false;
@@ -551,9 +608,15 @@ const ACCOUNTS = (() => {
             cookie,
             accessToken: '',
           });
+          if (cancelled || settled) {
+            // 用户已取消但后端已保存成功：不弹成功 toast、不 resolve(true)，仅静默刷新状态
+            loadPlatforms();
+            return;
+          }
           closeDialog(true);
           toast('Cookie 已保存', 'success');
         } catch (e) {
+          if (settled) return;
           err.hidden = false;
           err.textContent = errText(e);
           ok.disabled = false;
@@ -563,6 +626,7 @@ const ACCOUNTS = (() => {
       box.append(actions);
       overlay.append(box);
       document.body.append(overlay);
+      document.addEventListener('keydown', onKey);
       ta.focus();
     });
   }
@@ -578,94 +642,6 @@ const ACCOUNTS = (() => {
     view.menuOpen = null;
     render();
     const ok = await loginDialog(platform);
-    if (ok) await loadPlatforms();
-  }
-
-  async function startSmsLogin(platform) {
-    await startPasswordLogin(platform);
-  }
-
-  /** 手动填写 Cookie 对话框（网页登录异常时的保底方案） */
-  function manualCookieDialog(platform) {
-    return new Promise((resolve) => {
-      const overlay = el('div', 'dialog-overlay');
-      const box = el('div', 'dialog');
-      box.append(el('div', 'dialog-title', (platform.label || platform.id) + ' 手动填写 Cookie'));
-      const body = el('div', 'dialog-body stack');
-      body.append(
-        el('div', 'hint', '在系统浏览器登录该网盘后，从开发者工具复制整段 Cookie 粘贴到这里。')
-      );
-      const ta = el('textarea', 'textarea');
-      ta.rows = 4;
-      ta.placeholder = '粘贴 Cookie（形如 k1=v1; k2=v2; ...）';
-      const nickname = el('input', 'input');
-      nickname.placeholder = '备注名（可选）';
-      const err = el('div', 'err');
-      err.hidden = true;
-      body.append(nickname, ta, err);
-      box.append(body);
-      const closeDialog = (value) => {
-        overlay.classList.add('dialog-leaving');
-        window.setTimeout(() => {
-          overlay.remove();
-          resolve(value);
-        }, 180);
-      };
-      const actions = el('div', 'dialog-actions');
-      actions.append(button('取消', 'btn btn-ghost', () => closeDialog(false)));
-      const ok = button('保存', 'btn', async () => {
-        const cookie = ta.value.trim();
-        if (!cookie) {
-          err.hidden = false;
-          err.textContent = '请粘贴 Cookie';
-          return;
-        }
-        ok.disabled = true;
-        try {
-          await invoke('account_save', {
-            platform: platform.id,
-            nickname: nickname.value.trim() || (platform.label || platform.id) + '（手动）',
-            cookie,
-            accessToken: '',
-          });
-          closeDialog(true);
-          toast('Cookie 已保存', 'success');
-        } catch (e) {
-          err.hidden = false;
-          err.textContent = errText(e);
-          ok.disabled = false;
-        }
-      });
-      actions.append(ok);
-      box.append(actions);
-      overlay.append(box);
-      document.body.append(overlay);
-      ta.focus();
-    });
-  }
-
-  async function startManualCookie(platform) {
-    view.menuOpen = null;
-    render();
-    const ok = await manualCookieDialog(platform);
-    if (ok) await loadPlatforms();
-  }
-
-  async function startPasswordLogin(platform) {
-    view.menuOpen = null;
-    render();
-    const ok = await loginDialog(platform);
-    if (ok === 'need_sms') {
-      await startSmsLogin(platform);
-      return;
-    }
-    if (ok) await loadPlatforms();
-  }
-
-  async function startSmsLogin(platform) {
-    view.menuOpen = null;
-    render();
-    const ok = await startSmsLogin(platform);
     if (ok) await loadPlatforms();
   }
 
@@ -755,9 +731,13 @@ const ACCOUNTS = (() => {
           await loadPlatforms();
         }
         if (session.enterBrowse && saved) {
-          // 点卡片发起：登录成功后进入该网盘浏览
-          const p = platformOf(session.platform);
-          if (p) openPlatform({ ...p, logged_in: true });
+          // 点卡片发起：登录成功后进入该网盘浏览（天翼189 不支持个人盘浏览，停留在账号列表）
+          if (String(session.platform).toLowerCase() === 'pan189') {
+            toast('天翼189 暂不支持在个人盘内浏览文件，可通过解析页粘贴分享链接下载', 'info', 3600);
+          } else {
+            const p = platformOf(session.platform);
+            if (p) openPlatform({ ...p, logged_in: true });
+          }
         }
         return;
       }
@@ -790,13 +770,14 @@ const ACCOUNTS = (() => {
     render();
   }
 
-  /** 多账号管理：列出该平台所有账号，可切换活跃账号 / 删除单个账号 */
+  /** 多账号管理：列出该平台所有账号，可切换活跃账号 / 行内二次确认删除 / 登录新账号 */
   async function openAccountsDialog(platform) {
     view.menuOpen = null;
     render();
     let accounts = [];
     try {
-      accounts = await invoke('accounts_list', { platform: platform.id });
+      const list = await invoke('accounts_list', { platform: platform.id });
+      accounts = Array.isArray(list) ? list : [];
     } catch (_) {
       accounts = [];
     }
@@ -806,72 +787,204 @@ const ACCOUNTS = (() => {
       activeId = (act && act.id) || '';
     } catch (_) {}
     return new Promise((resolve) => {
+      let changed = false; // 本次弹窗内是否切换或删除过账号，关闭时统一返回给外层
+      let settled = false;
+      let deleteTimer = 0;
+      let resetArmedRow = null; // 当前处于二次确认状态的行复位函数（同时只允许一行处于待确认）
+
       const overlay = el('div', 'dialog-overlay');
       const box = el('div', 'dialog');
-      box.append(el('div', 'dialog-title', (platform.label || platform.id) + ' 账号管理'));
+      { const title = el('div', 'dialog-title'); const t = el('span', null); t.append(el('span', null, String(platform.label || platform.id)), document.createTextNode(' '), el('span', null, '账号管理')); title.append(t); box.append(title); }
       const body = el('div', 'dialog-body stack');
-      if (!accounts.length) {
-        body.append(el('div', 'empty-title', '还没有保存的账号'));
-      }
-      accounts.forEach((acc) => {
-        const row = el('div', 'list-row');
-        const main = el('div', 'list-row-main');
-        const titleRow = el('div', 'row');
-        titleRow.append(el('div', 'list-row-title', acc.nickname || acc.id || '账号'));
-        if (acc.id === activeId) titleRow.append(el('span', 'badge badge-ok', '当前'));
-        main.append(titleRow);
-        main.append(el('div', 'list-row-sub', '更新于 ' + new Date(Number(acc.updated_at) || Date.now()).toLocaleString()));
-        row.append(main);
-        const actions = el('div', 'row');
-        if (acc.id !== activeId) {
-          actions.append(button('设为当前', 'btn btn-sm btn-outline', async () => {
-            try {
-              await invoke('account_set', { platform: platform.id, accountId: acc.id });
-              toast('已切换账号', 'success');
-              closeDialog(true);
-            } catch (e) {
-              toast('切换失败：' + errText(e), 'error');
-            }
-          }));
-        }
-        actions.append(button('删除', 'btn btn-sm btn-ghost', async () => {
-          try {
-            await invoke('account_remove', { platform: platform.id, accountId: acc.id });
-            toast('账号已删除', 'success');
-            closeDialog(true);
-            openAccountsDialog(platform);
-          } catch (e) {
-            toast('删除失败：' + errText(e), 'error');
-          }
-        }));
-        row.append(actions);
-        body.append(row);
-      });
+      const rowsBox = el('div', 'stack');
+      body.append(rowsBox);
       box.append(body);
-      const actions = el('div', 'dialog-actions');
-      const closeDialog = (value) => {
+
+      const clearDeleteTimer = () => {
+        if (deleteTimer) {
+          window.clearTimeout(deleteTimer);
+          deleteTimer = 0;
+        }
+      };
+      const clearArmedRow = () => {
+        clearDeleteTimer();
+        if (resetArmedRow) {
+          const reset = resetArmedRow;
+          resetArmedRow = null;
+          reset();
+        }
+      };
+
+      const renderRows = () => {
+        clearArmedRow();
+        rowsBox.replaceChildren();
+        if (!accounts.length) {
+          rowsBox.append(el('div', 'empty-title', '还没有保存的账号'));
+          return;
+        }
+        accounts.forEach((acc) => {
+          const isActive = acc.id === activeId;
+          const row = el('div', 'list-row');
+          const main = el('div', 'list-row-main');
+          const titleRow = el('div', 'row');
+          titleRow.append(el('div', 'list-row-title', acc.nickname || acc.id || '账号'));
+          if (isActive) titleRow.append(el('span', 'badge badge-ok', '当前'));
+          main.append(titleRow);
+          // 后端序列化为 camelCase updatedAt；仅在时间戳无效时回退当前时间
+          const ts = Number(acc.updatedAt || acc.updated_at);
+          const updatedMs = Number.isFinite(ts) && ts > 0 ? ts : Date.now();
+          const sub = el('div', 'list-row-sub');
+          sub.style.display = 'block'; // 避免 .list-row-sub 的 flex gap 叠加在文字空格上产生过大间距
+          sub.append(el('span', null, '更新于 '), el('span', null, new Date(updatedMs).toLocaleString()));
+          main.append(sub);
+          row.append(main);
+
+          const actions = el('div', 'row');
+          if (!isActive) {
+            const setBtn = button('设为当前', 'btn btn-sm btn-outline', async () => {
+              setBtn.disabled = true;
+              try {
+                await invoke('account_set', { platform: platform.id, accountId: acc.id });
+                changed = true;
+                toast('已切换账号', 'success');
+                // 弹窗内局部刷新高亮，不关窗、不产生没人 await 的新弹窗 Promise
+                if (settled) loadPlatforms();
+                else await refreshAccountRows();
+              } catch (e) {
+                if (!settled) {
+                  setBtn.disabled = false;
+                  toast('切换失败：' + errText(e), 'error');
+                }
+              }
+            });
+            actions.append(setBtn);
+          }
+          let armed = false;
+          let hintNode = null;
+          const delBtn = button('删除', 'btn btn-sm btn-ghost', async () => {
+            if (settled) return;
+            if (!armed) {
+              // 第一次点击：进入行内二次确认（3 秒未再点自动还原）
+              clearArmedRow();
+              armed = true;
+              delBtn.className = 'btn btn-sm btn-danger';
+              delBtn.textContent = '确认删除？';
+              hintNode = el('span', 'hint', isActive ? '当前为活跃账号，再点一次确认删除' : '再点一次确认删除');
+              actions.insertBefore(hintNode, delBtn);
+              resetArmedRow = () => {
+                armed = false;
+                delBtn.className = 'btn btn-sm btn-ghost';
+                delBtn.textContent = '删除';
+                if (hintNode) {
+                  hintNode.remove();
+                  hintNode = null;
+                }
+              };
+              deleteTimer = window.setTimeout(clearArmedRow, 3000);
+              return;
+            }
+            // 第二次点击：真正删除该账号并局部刷新行列表
+            clearArmedRow();
+            delBtn.disabled = true;
+            try {
+              await invoke('account_remove', { platform: platform.id, accountId: acc.id });
+              changed = true;
+              toast('账号已删除', 'success');
+              if (settled) loadPlatforms();
+              else await refreshAccountRows();
+            } catch (e) {
+              if (!settled) {
+                delBtn.disabled = false;
+                toast('删除失败：' + errText(e), 'error');
+              }
+            }
+          });
+          actions.append(delBtn);
+          row.append(actions);
+          rowsBox.append(row);
+        });
+      };
+
+      async function refreshAccountRows() {
+        clearArmedRow();
+        try {
+          const list = await invoke('accounts_list', { platform: platform.id });
+          accounts = Array.isArray(list) ? list : [];
+        } catch (_) {
+          accounts = [];
+        }
+        activeId = '';
+        try {
+          const act = await invoke('account_active', { platform: platform.id });
+          activeId = (act && act.id) || '';
+        } catch (_) {}
+        if (!settled) renderRows();
+      }
+
+      const onKey = (event) => {
+        if (event.key === 'Escape' && !event.defaultPrevented) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeDialog();
+        }
+      };
+      const closeDialog = () => {
+        if (settled) return;
+        settled = true;
+        clearArmedRow();
+        document.removeEventListener('keydown', onKey);
         overlay.classList.add('dialog-leaving');
         window.setTimeout(() => {
           overlay.remove();
-          resolve(value);
         }, 180);
+        resolve(changed);
       };
-      const addBtn = button('添加账号', 'btn btn-outline', () => {
-        closeDialog(false);
+
+      const actionsBar = el('div', 'dialog-actions');
+      const addBtn = button('登录新账号', 'btn btn-outline', async () => {
+        if (settled) return;
+        addBtn.disabled = true;
+        let existing = accounts;
+        try {
+          const list = await invoke('accounts_list', { platform: platform.id });
+          if (Array.isArray(list)) existing = list;
+        } catch (_) {}
+        if (settled) return;
+        let confirmed = true;
+        if (existing.length) {
+          // 公共确认框在 #dialog-root（z-index:1000）内，天然高于自建遮罩，无需临时降层
+          confirmed = await ui.confirm({
+            title: '登录新账号',
+            body: '当前平台已保存账号，重新登录将替换现有账号凭证。',
+            confirmText: '继续登录',
+            cancelText: '取消',
+            danger: true,
+          });
+        }
+        if (!confirmed || settled) {
+          if (!settled) addBtn.disabled = false;
+          return;
+        }
         const webLogin = supportsWebLogin(platform.id);
+        closeDialog();
         if (webLogin) startLogin(platform.id, true);
         else startPasswordLogin(platform);
       });
-      actions.append(button('关闭', 'btn btn-ghost', () => closeDialog(false)), addBtn);
-      box.append(actions);
+      actionsBar.append(addBtn, button('完成', 'btn', () => closeDialog()));
+      box.append(actionsBar);
       overlay.append(box);
       document.body.append(overlay);
+      document.addEventListener('keydown', onKey);
+      renderRows();
     });
   }
 
   async function startAccountManager(platform) {
     const changed = await openAccountsDialog(platform);
-    if (changed) await loadPlatforms();
+    if (changed === true) {
+      await loadPlatforms();
+      render();
+    }
   }
 
   async function removeAccount(platformId) {
@@ -963,9 +1076,17 @@ const ACCOUNTS = (() => {
       if (platform.logged_in) titleRow.append(el('span', 'badge badge-ok', '已登录'));
       main.append(titleRow);
       const sub = el('div', 'list-row-sub');
-      if (pendingLogin && pendingLogin.platform === platform.id) sub.textContent = pendingLogin.statusText;
-      else if (platform.logged_in) sub.textContent = platform.nickname || '点击进入个人盘';
-      else sub.textContent = '点击登录后浏览个人盘';
+      if (pendingLogin && pendingLogin.platform === platform.id) {
+        sub.textContent = pendingLogin.statusText;
+      } else if (platform.logged_in && String(platform.id).toLowerCase() === 'pan189') {
+        // 保留昵称便于辨认账号，能力边界说明放独立静态文本节点
+        sub.append(el('span', null, platform.nickname || '已登录'));
+        sub.append(el('span', null, '支持解析 · 暂不支持个人盘浏览'));
+      } else if (platform.logged_in) {
+        sub.textContent = platform.nickname || '点击进入个人盘';
+      } else {
+        sub.textContent = '点击登录后浏览个人盘';
+      }
       main.append(sub);
       card.append(main);
 
@@ -1110,6 +1231,15 @@ const ACCOUNTS = (() => {
             }));
             menu.append(button('退出登录', 'dropdown-item danger', async () => {
               view.videoMenuOpen = null;
+              render();
+              const ok = await ui.confirm({
+                title: '退出登录',
+                body: '确定退出该视频平台？此操作将清除已保存的登录凭证。',
+                confirmText: '退出登录',
+                cancelText: '取消',
+                danger: true,
+              });
+              if (!ok) return;
               try {
                 await invoke('account_remove', { platform: vp.id, accountId: null });
                 toast('已退出 ' + vp.label, 'info');
@@ -1162,7 +1292,11 @@ const ACCOUNTS = (() => {
     const box = el('div', 'grow');
     const dirName = view.stack.length ? view.stack[view.stack.length - 1].name : (platform.label || platform.id) + ' · 个人盘';
     box.append(el('div', 'browse-title', dirName));
-    box.append(el('div', 'browse-sub', (platform.label || platform.id) + (view.files.length ? ' · ' + view.files.length + ' 项' : '')));
+    const sub = el('div', 'browse-sub');
+    sub.append(el('span', null, platform.label || platform.id));
+    const subCount = el('span');
+    sub.append(subCount);
+    box.append(sub);
     head.append(back, box);
     head.append(el('span', 'badge badge-ok', '已登录'));
     host.append(head);
@@ -1183,48 +1317,64 @@ const ACCOUNTS = (() => {
     if (view.stack.length) crumbs.append(button('↑ 上级', 'btn btn-ghost btn-xs', goUp));
     host.append(crumbs);
 
-    // 搜索框（过滤当前目录的文件名）
+    // 搜索框（过滤当前目录的文件名）：只重绘结果子容器，input 本身不销毁所以不丢焦点和光标
     const searchWrap = el('div', 'search-row');
     const searchIcon = el('span', 'search-icon');
     searchIcon.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>';
     const searchInput = el('input', 'input');
     searchInput.placeholder = '搜索当前目录';
     searchInput.value = view.search || '';
+    const resultBox = el('div');
     searchInput.addEventListener('input', () => {
       view.search = searchInput.value;
-      render();
+      renderFilesOnly(resultBox, subCount);
     });
     searchWrap.append(searchIcon, searchInput);
     host.append(searchWrap);
+    host.append(resultBox);
+    renderFilesOnly(resultBox, subCount);
+  }
+
+  /** 只刷新浏览页的结果列表与「· N 项」计数副标题，不动搜索框等工具区 */
+  function renderFilesOnly(resultBox, subCount) {
+    if (!resultBox) return;
+    const keyword = String(view.search || '').trim().toLowerCase();
+    const files = keyword
+      ? view.files.filter((file) => String(file.file_name || '').toLowerCase().includes(keyword))
+      : view.files;
+    if (subCount) {
+      // 「 项」与数字放在同一文本节点，便于命中 i18n 的数字单位拼接规则
+      subCount.textContent = (view.files.length || keyword) ? ' · ' + files.length + ' 项' : '';
+    }
+    resultBox.replaceChildren();
 
     if (pendingLogin && pendingLogin.enterBrowse && pendingLogin.platform === view.selected) {
       const waitCard = el('div', 'card stack');
       waitCard.append(loadingBlock('等待登录完成…'));
       waitCard.append(el('div', 'hint', '登录成功后会自动加载该网盘的文件列表'));
       waitCard.append(button('取消登录', 'btn btn-sm btn-outline', cancelLogin));
-      host.append(waitCard);
+      resultBox.append(waitCard);
       return;
     }
     if (view.dirLoading) {
-      host.append(loadingBlock('读取目录…'));
-    } else if (view.error) {
-      host.append(errorCard('读取失败：' + view.error, () => loadDir(currentDirToken())));
-    } else if (!view.files.length) {
-      host.append(emptyState('这个目录是空的', view.stack.length ? '点「↑ 上级」返回' : '换一个网盘试试'));
-    } else {
-      const keyword = String(view.search || '').trim().toLowerCase();
-      const files = keyword
-        ? view.files.filter((file) => String(file.file_name || '').toLowerCase().includes(keyword))
-        : view.files;
-      if (keyword && !files.length) {
-        host.append(emptyState('没有匹配的文件', '试试换个关键词，或清空搜索'));
-      } else {
-        const list = el('div', 'list');
-        if (view.fileAnim) list.classList.add('list-enter');
-        files.forEach((file) => list.append(buildFileRow(file)));
-        host.append(list);
-      }
+      resultBox.append(loadingBlock('读取目录…'));
+      return;
     }
+    if (view.error) {
+      resultBox.append(errorCard('读取失败：' + view.error, () => loadDir(currentDirToken())));
+    } else if (!view.files.length) {
+      resultBox.append(emptyState('这个目录是空的', view.stack.length ? '点「↑ 上级」返回' : '换一个网盘试试'));
+    } else if (keyword && !files.length) {
+      resultBox.append(emptyState('没有匹配的文件', '试试换个关键词，或清空搜索'));
+    } else {
+      const list = el('div', 'list');
+      // 入场动画首次消费后复位，搜索过滤不加重播类
+      if (view.fileAnim) list.classList.add('list-enter');
+      view.fileAnim = false;
+      files.forEach((file) => list.append(buildFileRow(file)));
+      resultBox.append(list);
+    }
+    view.fileAnim = false;
   }
 
   function buildFileRow(file) {
@@ -1236,14 +1386,16 @@ const ACCOUNTS = (() => {
     row.append(iconBox);
 
     const main = el('div', 'list-row-main');
-    main.append(el('div', 'list-row-title', name));
+    const title = el('div', 'list-row-title', name);
+    title.title = name; // 截断文件名悬停显示完整文件名
+    main.append(title);
     main.append(el('div', 'list-row-sub', isDir ? '目录' : fmtSize(file.size)));
     row.append(main);
 
     const actions = el('div', 'row');
     if (!isDir) {
       actions.append(button('下载', 'btn btn-sm', () => downloadFile(file)));
-      actions.append(button('重命名', 'btn btn-sm btn-ghost', () => renameFile(file)));
+      // 后端各网盘均不支持重命名，不再渲染「重命名」入口（renameFile 函数保留）
     }
     actions.append(button('删除', 'btn btn-sm btn-ghost', () => deleteFile(file)));
     // 行内按钮点击不触发整行（进入目录/下载）

@@ -384,7 +384,58 @@ export const EN = {
   "是否下载？可先复制链接，确认后开始下载。": "Download this file? You can copy the link first, then confirm to start.",
   "已获取下载链接（免转存）": "Link retrieved (no-save)",
   "复制失败，请手动选中复制": "Copy failed — please select and copy manually",
-  "是否下载？": "Download this file?"
+  "是否下载？": "Download this file?",
+  "线程数": "Threads",
+  "任务状态已变化，暂停未生效": "Task state changed; pause was not applied",
+  "任务状态已变化，无法重新开始": "Task state changed; cannot restart",
+  "任务状态已变化，取消未生效": "Task state changed; cancel was not applied",
+  "当前状态不支持重试": "Retry is not available in current state",
+  "任务不存在或已被删除": "Task does not exist or was removed",
+  "文件及所在文件夹均不存在（可能已被移动或删除）": "File and its folder no longer exist (may have been moved or deleted)",
+  "本地文件删除失败（可能被其它程序占用或权限不足）：": "Failed to delete local file (in use or permission denied): ",
+  "确认删除？": "Confirm delete?",
+  "再点一次确认删除": "Click again to confirm deletion",
+  "当前为活跃账号，再点一次确认删除": "Active account — click again to confirm deletion",
+  "登录新账号": "Sign in new account",
+  "当前平台已保存账号，重新登录将替换现有账号凭证。": "This platform already has a saved account. Signing in again will replace its credentials.",
+  "继续登录": "Continue sign-in",
+  "完成": "Done",
+  "支持解析 · 暂不支持个人盘浏览": "Share parse supported · Personal drive browsing not supported",
+  "天翼189 暂不支持在个人盘内浏览文件，可通过解析页粘贴分享链接下载": "Tianyi 189 does not support browsing personal drive files here yet; paste a share link on the Parse page to download",
+  "确定退出该视频平台？此操作将清除已保存的登录凭证。": "Sign out of this video platform? Saved login credentials will be cleared.",
+  "已保存": "Saved",
+  "启动中…": "Starting…",
+  "停止中…": "Stopping…",
+  "留空使用系统下载目录": "Leave empty to use system Downloads folder",
+  "留空则保存到系统下载目录（Downloads）。": "When left empty, files are saved to the system Downloads folder.",
+  "Gopeed 单任务上限 256 线程，过大值收益有限。": "Gopeed supports up to 256 threads per task; higher values give little benefit.",
+  "打开所在位置": "Open file location",
+  "点击打开文件所在位置": "Click to open file location",
+  "点击打开保存目录": "Click to open save folder",
+  "确定删除任务：": "Delete task: ",
+  "同时删除本地文件": "Also delete local file",
+  "尚未生成完整本地文件，删除任务只会清理临时分片": "No complete local file yet; deleting only cleans temporary parts",
+  "已删除任务和本地文件": "Task and local file removed",
+  "已重新开始下载": "Download restarted",
+  "重新开始下载": "Restart download",
+  "当前版本暂不支持断点续传，继续下载将从头重新开始，已下载进度不会保留。": "Resume from breakpoint is not supported yet. The download will restart from 0% and current progress will be discarded.",
+  "大小未知": "Size unknown",
+  "已复制": "Copied",
+  "保存到：": "Save to: ",
+  "免转存": "No-save",
+  "已加入下载队列": "Added to download queue",
+  "该文件正在下载中": "This file is already downloading",
+  "打开所在位置失败：": "Failed to open location: ",
+  "任务已暂停，请到「下载」页继续或删除": "Task paused. Go to Downloads page to resume or remove",
+  "视频链接": "Video link",
+  "提示：粘贴带「提取码」的完整分享文案会自动识别提取码；登录态失效请到「账号」页重新登录；Ctrl + Enter 可直接解析。": "Tip: pasting full share text with an extraction code includes the code automatically; re-login on the Accounts page if session expired; Ctrl + Enter to parse.",
+  "提示：该分享可能需要提取码，请把带「提取码：xxxx」的完整分享文案一起粘贴到上方输入框。": "Tip: This share may need an extraction code. Paste the full share text with its code into the input box above.",
+  "提示：网盘登录态可能已失效，请到左侧「账号」页重新登录该网盘后再试。": "Tip: The drive login session may have expired. Re-login to this drive on the Accounts page and try again.",
+  "提示：请检查链接是否完整有效；若该网盘需要登录，请到「账号」页登录后再解析。": "Tip: Check that the link is complete and valid; if login is required, sign in on the Accounts page first.",
+  "查看更新": "View update",
+  "稍后": "Later",
+  "进行中": "Active",
+  "已结束": "Finished"
 };
 
 /** 片段规则：带尾随空格 / 冒号 / "（" / "，共" 结尾，或英文值以空格结尾的 key */
@@ -416,6 +467,7 @@ const INFIXES = [
   [' 小时前', ' h ago'],
   [' 天前', ' days ago'],
   [' 个进行中 · 共 ', ' active · total '],
+  [' 个下载中 · 共 ', ' downloading · total '],
   [' 个任务', ' tasks'],
   [' 个文件', ' files'],
   [' 项', ' items'],
@@ -503,15 +555,29 @@ export function translateString(raw) {
   if (EN[trimmed] !== undefined) return raw.replace(trimmed, EN[trimmed]);
   let out = trimmed;
   // 1) 片段替换（长 key 优先）："发现新版本 " / "当前版本 " / "解析成功，共 " / "下载失败：" ...
+  let translated = false;
   for (const [zh, en] of SEGMENTS) {
     if (!out.includes(zh)) continue;
-    let e = en.replace(/\s+$/, '');
-    if (zh.endsWith(' ') || /[：:]$/.test(zh)) e += ' ';
-    out = out.split(zh).join(e);
+    let e = String(en);
+    if (!e.endsWith(' ') && (zh.endsWith(' ') || /[：:]$/.test(zh))) e += ' ';
+    // 保留词典英文值尾随空格；若原文在 zh 后紧跟空格则吸收掉一个，避免双空格
+    const parts = out.split(zh);
+    let rebuilt = parts[0];
+    for (let idx = 1; idx < parts.length; idx++) {
+      let tail = parts[idx];
+      if (e.endsWith(' ') && tail.startsWith(' ')) tail = tail.slice(1);
+      rebuilt += e + tail;
+    }
+    out = rebuilt;
+    translated = true;
   }
-  // 2) 数字/单位拼接 + 标点兜底
+  // 2) 数字/单位拼接；中文标点只在句子里确实翻出了英文片段时才替换（避免纯中文原句被改成半角混杂串）
   for (const [zh, en] of INFIXES) {
-    if (out.includes(zh)) out = out.split(zh).join(en);
+    if (!out.includes(zh)) continue;
+    const punctOnly = /^[（），：；！？]+$/.test(zh);
+    if (punctOnly && !translated) continue;
+    out = out.split(zh).join(en);
+    if (!punctOnly) translated = true;
   }
   // 3) 后缀
   for (const [zh, en] of SUFFIXES) {
