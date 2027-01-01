@@ -1041,15 +1041,42 @@ async fn fresh_headers_for_transfer(headers: &[(String, String)]) -> Vec<(String
 fn retry_backoff_ms(round: usize) -> u64 {
     #[cfg(test)]
     {
-        (round as u64) * 40
+        (round as u64) * 20
     }
     #[cfg(not(test))]
     {
-        match round {
-            1 => 2000,
-            _ => 5000,
-        }
+        (round as u64).saturating_mul(2000).min(10_000)
     }
+}
+
+/// 读取用户设置的同引擎自动重试次数（0~10；单测默认 0，重试逻辑用显式传 max_retries 的内部函数单测，
+/// 避免单测读取开发者本机真实 settings.json 导致行为不确定）。
+fn task_auto_retry_count() -> usize {
+    #[cfg(test)]
+    {
+        0
+    }
+    #[cfg(not(test))]
+    {
+        crate::settings::Settings::load().retry_count.clamp(0, 10) as usize
+    }
+}
+
+/// 是否在下一轮重试前重解析 B站 签名直链：第 1 次重试时刷一次，后续仅在上轮报错像链接过期/防盗链（403/416/HTML）时刷，
+/// 避免纯网络超时下连续多轮重解析+画质探测拖慢恢复。
+fn should_refresh_bili(round: usize, last_err: Option<&anyhow::Error>) -> bool {
+    if round == 0 {
+        return false;
+    }
+    if round == 1 {
+        return true;
+    }
+    last_err
+        .map(|e| {
+            let m = format!("{e:#}");
+            m.contains("403") || m.contains("416") || m.contains("HTML") || m.contains("防盗链")
+        })
+        .unwrap_or(false)
 }
 
 fn url_path_key(u: &str) -> &str {
@@ -1135,6 +1162,16 @@ async fn dash_transfer(
     seq: u64,
     staging: &Path,
 ) -> Result<PathBuf> {
+    dash_transfer_with_retries(mgr, rec, seq, staging, task_auto_retry_count()).await
+}
+
+async fn dash_transfer_with_retries(
+    mgr: &TaskManager,
+    rec: &TaskRecord,
+    seq: u64,
+    staging: &Path,
+    max_retries: usize,
+) -> Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     let id = rec.data.task.id;
@@ -1169,7 +1206,7 @@ async fn dash_transfer(
         }
     };
 
-    let max_retries = 2usize;
+    let max_retries = max_retries.min(10);
     let mut last_err: Option<anyhow::Error> = None;
     let mut got_pair: Option<(PathBuf, PathBuf)> = None;
 
@@ -1194,7 +1231,7 @@ async fn dash_transfer(
         };
 
         // 重试轮若保存了 B站 原视频页链接，重新解析刷新过期签名直链（视频+音频一起换）并落盘
-        if round > 0 && !rec.data.source_page_url.trim().is_empty() {
+        if !rec.data.source_page_url.trim().is_empty() && should_refresh_bili(round, last_err.as_ref()) {
             match refresh_bili_links_for_task(rec).await {
                 Ok((nu, na, nh, nah)) => {
                     v_url = nu;
@@ -1319,8 +1356,17 @@ async fn dash_transfer(
 }
 
 /// 内置分片断点续传下载：先下到保存目录下的 staging（`.yunx_rs_{id}.tmp`），按 `plan` 签名复用磁盘分片续传，
-/// 支持同引擎有限重试（不跨引擎）；成功后移动到「同名自动编号」的最终路径并清理 staging，失败保留 staging 供续传。
+/// 支持按设置的重试次数做同引擎有限重试（不跨引擎）；成功后移动到「同名自动编号」的最终路径并清理 staging，失败保留 staging 供续传。
 async fn builtin_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Result<PathBuf> {
+    builtin_transfer_with_retries(mgr, rec, seq, task_auto_retry_count()).await
+}
+
+async fn builtin_transfer_with_retries(
+    mgr: &TaskManager,
+    rec: &TaskRecord,
+    seq: u64,
+    max_retries: usize,
+) -> Result<PathBuf> {
     let id = rec.data.task.id;
     let dir = save_dir_path(&rec.data.save_dir);
     std::fs::create_dir_all(&dir)
@@ -1333,7 +1379,7 @@ async fn builtin_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Resu
 
     let flat = flat_file_name(&rec.data.task.name);
     let threads = rec.data.threads.clamp(1, 16384) as usize;
-    let max_retries = 2usize;
+    let max_retries = max_retries.min(10);
     let mut last_err: Option<anyhow::Error> = None;
 
     for round in 0..=max_retries {
@@ -1349,7 +1395,7 @@ async fn builtin_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Resu
 
         let mut url = rec.data.task.url.clone();
         let mut headers = fresh_headers_for_transfer(&rec.data.headers).await;
-        if round > 0 && !rec.data.source_page_url.trim().is_empty() {
+        if !rec.data.source_page_url.trim().is_empty() && should_refresh_bili(round, last_err.as_ref()) {
             if let Ok((nu, _na, nh, _nah)) = refresh_bili_links_for_task(rec).await {
                 url = nu;
                 headers = nh;
@@ -3095,6 +3141,102 @@ mod tests {
         let resumed_bytes: u64 = reqs.iter().map(|(s, e)| e - s + 1).sum();
         assert_eq!(resumed_bytes, total - part_size, "恢复阶段拉取的字节数应恰好等于剩余未下字节");
         assert!(!staging.exists(), "完成后 staging 必须清理掉");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn configured_retry_count_controls_retry_rounds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 512KB 文件（<2MiB 走单流），探测 bytes=0-0 回 206，真正下载 GET 恒回 500 → 每轮恰好 2 个请求（1 探测 + 1 下载）
+        let total = 512 * 1024u64;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_srv = hits.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let h = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 512];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 { return; }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                    }
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    h.fetch_add(1, Ordering::SeqCst);
+                    if req.contains("Range: bytes=0-0") || req.contains("range: bytes=0-0") {
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/{total}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&[0u8]).await;
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let dir = temp_dir("retry-count-param");
+        let manager = TaskManager::new_with_path(dir.join("tasks.json"));
+        let mk_rec = |id: u64, run_seq: u64| {
+            let data = StoredTask {
+                task: Task {
+                    id,
+                    name: format!("r{id}.bin"),
+                    url: format!("http://{addr}/r{id}.bin"),
+                    engine: "builtin".to_string(),
+                    status: STATUS_RUNNING.to_string(),
+                    total: 0,
+                    downloaded: 0,
+                    speed: 0,
+                    save_path: String::new(),
+                    error: String::new(),
+                    created_at: 1,
+                    phase: String::new(),
+                },
+                save_dir: dir.join("out").to_string_lossy().into_owned(),
+                threads: 2,
+                headers: Vec::new(),
+                audio_url: String::new(),
+                audio_headers: Vec::new(),
+                force_hls: false,
+                source_page_url: String::new(),
+            };
+            {
+                let mut st = lock(&manager.inner.state);
+                st.tasks.insert(id, TaskRecord { data: data.clone(), run_seq, last_emit: Instant::now(), meter: SpeedMeter::new() });
+            }
+            TaskRecord { data, run_seq, last_emit: Instant::now(), meter: SpeedMeter::new() }
+        };
+
+        // max_retries = 0：只跑首轮，不重试
+        let r0 = mk_rec(101, 1);
+        let res0 = builtin_transfer_with_retries(&manager, &r0, 1, 0).await;
+        assert!(res0.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "0 次重试时只应有 1 轮（探测 1 + 下载 1 = 2 请求）");
+
+        // max_retries = 3：共 4 轮（首次 + 3 次重试），失败保留断点
+        let h_before = hits.load(Ordering::SeqCst);
+        let r1 = mk_rec(102, 1);
+        let res1 = builtin_transfer_with_retries(&manager, &r1, 1, 3).await;
+        assert!(res1.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst) - h_before, 8, "3 次重试应有 4 轮 = 8 次请求");
+
+        // max_retries 超过 10 时内部也钳制到 10（最多 11 轮 = 22 请求）
+        let h_before2 = hits.load(Ordering::SeqCst);
+        let r2 = mk_rec(103, 1);
+        let res2 = builtin_transfer_with_retries(&manager, &r2, 1, 99).await;
+        assert!(res2.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst) - h_before2, 22, "重试次数内部上限钳制为 10（11 轮）");
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

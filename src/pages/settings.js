@@ -2,7 +2,7 @@
  * 设置页：一级入口列表（分类）→ 点击进入二级明细页（对齐原版 SettingsScreen 的两级结构）。
  *
  * 分区（对齐原版 SettingsSection）：
- *   下载     —— 引擎 / 线程数 / 保存目录
+ *   下载     —— 引擎 / 线程数 / 重试次数 / 保存目录
  *   网络     —— GitHub 镜像 / GitHub Token
  *   外观     —— 主题色 / 深浅色
  *   数据与日志 —— 数据目录说明
@@ -37,7 +37,7 @@ const SETTINGS = (() => {
 
   /** 一级分区定义（对齐原版 SettingsSection） */
   const SECTIONS = [
-    { id: 'download', title: '下载', summary: '引擎部署 · 线程数 · 保存目录' },
+    { id: 'download', title: '下载', summary: '引擎部署 · 线程数 · 重试次数 · 保存目录' },
     { id: 'network', title: '网络', summary: 'GitHub 镜像 · Token' },
     { id: 'appearance', title: '外观', summary: '主题色 · 深浅色 · 语言' },
     { id: 'datalog', title: '数据与日志', summary: '数据目录 · 任务数据' },
@@ -473,6 +473,89 @@ const SETTINGS = (() => {
     box.replaceChildren(titleEl, threadRow, preset, el('div', 'hint', hintText));
   }
 
+  /* ---------------- 下载重试次数（同引擎断点续传） ---------------- */
+  function renderRetryCountSection(box) {
+    if (!box) return;
+    const clampVal = (n) => Math.max(0, Math.min(10, Math.round(n)));
+    const savedVal = () => {
+      const raw = Number(settings().retry_count);
+      return clampVal(Number.isFinite(raw) ? raw : 3);
+    };
+    let val = savedVal();
+    let saving = false;
+    const dirtyRef = { dirty: false };
+
+    box.append(sectionLabel('下载重试次数'));
+    const row = el('div', 'thread-row');
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = '0';
+    slider.max = '10';
+    slider.step = '1';
+    slider.className = 'thread-slider';
+    const numInput = document.createElement('input');
+    numInput.type = 'number';
+    numInput.min = '0';
+    numInput.max = '10';
+    numInput.step = '1';
+    numInput.className = 'input thread-num';
+    numInput.dataset.settingKey = 'retry_count';
+    row.append(slider, numInput);
+
+    const preset = el('div', 'chips');
+    [0, 1, 2, 3, 5, 10].forEach((n) => {
+      const b = button(String(n), 'chip chip-outline', () => {
+        syncVal(n);
+        saveVal();
+      });
+      b.dataset.n = String(n);
+      preset.append(b);
+    });
+
+    const highlight = () => {
+      [...preset.children].forEach((c) => c.classList.toggle('chip-primary', Number(c.dataset.n) === val));
+      slider.style.setProperty('--fill', ((val / 10) * 100).toFixed(1) + '%');
+    };
+    function syncVal(n) {
+      val = clampVal(n);
+      slider.value = String(val);
+      numInput.value = String(val);
+      highlight();
+    }
+    const saveVal = async () => {
+      if (saving) { dirtyRef.dirty = true; return false; }
+      const nextStr = String(val);
+      if (String(settings().retry_count ?? 3) === nextStr) return true;
+      saving = true;
+      dirtyRef.dirty = false;
+      let ok = false;
+      try {
+        ok = await setSetting('retry_count', nextStr);
+        if (!ok && !dirtyRef.dirty) syncVal(savedVal());
+        return ok;
+      } finally {
+        saving = false;
+        if (ok && dirtyRef.dirty && box.isConnected) {
+          dirtyRef.dirty = false;
+          saveVal();
+        }
+      }
+    };
+    slider.addEventListener('input', () => syncVal(Number(slider.value)));
+    slider.addEventListener('change', () => { saveVal(); });
+    numInput.addEventListener('change', () => {
+      const parsed = parseInt(numInput.value, 10);
+      if (!Number.isFinite(parsed) || Number.isNaN(parsed)) {
+        numInput.value = String(val);
+        return;
+      }
+      syncVal(parsed);
+      saveVal();
+    });
+    syncVal(val);
+    box.append(row, preset, el('div', 'hint', '失败后在同一引擎内自动重试的最大次数（0~10）。内置引擎按断点续传接着已下进度重试，不会从头下；设为 0 则不自动重试。'));
+  }
+
   /* ---------------- 渲染 ---------------- */
   function render() {
     const host = view.host;
@@ -593,7 +676,7 @@ const SETTINGS = (() => {
       // —— 引擎：一行三选一，选中项下方一行状态 + 操作 ——
       card.append(sectionLabel('下载引擎'));
       const ENGINE_DESC = {
-        builtin: '内置分片引擎：Range 多线程 + 写后校验，服务器不支持 Range 时自动回退单流，无需部署。',
+        builtin: '内置分片引擎：Range 多线程 + 断点续传 + 写后校验，服务器不支持 Range 时自动回退单流，无需部署。',
         aria2: 'Aria2：独立多线程引擎，多连接适合大文件；下载时会自动启动，无需手动启动。',
         gopeed: 'Gopeed：现代下载库，支持多协议可作备用引擎；下载时会自动启动，无需手动启动。',
       };
@@ -629,6 +712,12 @@ const SETTINGS = (() => {
       const threadBox = el('div', 'stack');
       renderThreadSection(threadBox);
       card.append(threadBox);
+
+      card.append(el('div', 'divider'));
+      // —— 下载重试次数（同引擎断点续传自动重试） ——
+      const retryBox = el('div', 'stack');
+      renderRetryCountSection(retryBox);
+      card.append(retryBox);
 
       card.append(el('div', 'divider'));
       // —— 保存目录 ——

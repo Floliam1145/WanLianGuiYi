@@ -34,6 +34,8 @@ pub struct Settings {
     pub threads_gopeed: u32,
     /// 界面语言：auto（跟随系统）/ zh / en
     pub language: String,
+    /// 下载失败后在同一引擎内自动重试的最大次数（0~10，0 = 不自动重试；内置按断点续传续下）
+    pub retry_count: u32,
 }
 
 impl Default for Settings {
@@ -54,6 +56,7 @@ impl Default for Settings {
             threads_aria2: 16,
             threads_gopeed: 16,
             language: "auto".to_string(),
+            retry_count: 3,
         }
     }
 }
@@ -155,6 +158,11 @@ impl Settings {
                     self.threads = n.clamp(1, 16384);
                 }
             }
+            "retry_count" => {
+                if let Ok(v) = value.trim().parse::<i64>() {
+                    self.retry_count = v.clamp(0, 10) as u32;
+                }
+            }
             "save_dir" => self.save_dir = value.to_string(),
             "mirror_prefix" => self.mirror_prefix = value.to_string(),
             "github_token" => self.github_token = value.to_string(),
@@ -241,8 +249,27 @@ mod compat_tests {
         assert_eq!(s.threads_gopeed, 24);
         // 新字段缺省 → 默认值
         assert_eq!(s.language, "auto");
+        assert_eq!(s.retry_count, 3);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_count_default_and_set_key_clamped() {
+        let mut s = Settings::default();
+        assert_eq!(s.retry_count, 3);
+        s.set_key_value("retry_count", "5");
+        assert_eq!(s.retry_count, 5);
+        s.set_key_value("retry_count", "0");
+        assert_eq!(s.retry_count, 0);
+        s.set_key_value("retry_count", "99");
+        assert_eq!(s.retry_count, 10);
+        s.set_key_value("retry_count", "-4");
+        assert_eq!(s.retry_count, 0);
+        s.set_key_value("retry_count", "abc");
+        assert_eq!(s.retry_count, 0, "非法字符串不应改动原值");
+        let loaded: Settings = serde_json::from_str(r#"{"retry_count": 7}"#).unwrap();
+        assert_eq!(loaded.retry_count, 7);
     }
 
     /// 窗口尺寸记忆：极小值（最小化时 Windows 报的 ~160x21）/ 负数 / NaN / 超大值
