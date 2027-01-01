@@ -2679,18 +2679,6 @@ async function runTaskAction(idOrTask, action, card) {
   }
 
   try {
-    if (action === 'resume') {
-      const latest = findTaskById(id) || (typeof idOrTask === 'object' ? idOrTask : null);
-      if (latest && taskDownloaded(latest) > 0) {
-        const ok = await confirmDialog({
-          title: '重新开始下载',
-          body: '当前版本暂不支持断点续传，继续下载将从头重新开始，已下载进度不会保留。',
-          confirmText: '重新开始下载',
-          cancelText: '取消',
-        });
-        if (!ok) return;
-      }
-    }
     await invoke(config.command, { id });
     toast(config.done, 'success');
     await loadTasks(false);

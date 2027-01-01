@@ -1038,11 +1038,6 @@ async fn fresh_headers_for_transfer(headers: &[(String, String)]) -> Vec<(String
     apply_refreshed_quark_headers(headers, &fresh_cookie)
 }
 
-/// 内置分片下载：先下到保存目录下的临时 staging 目录，完成后移动到「同名自动编号」的最终路径。
-///
-/// 用 staging 目录的原因：`download.rs` 的分片文件按 `.{file_name}.part{i}` 命名，
-/// 若文件名带子目录（文件夹下载保持目录结构）会和 part 命名拼歪；staging 内用扁平文件名最稳。
-/// 断点续传差异见文件头第 2 条（每次从 0 重下）。
 fn retry_backoff_ms(round: usize) -> u64 {
     #[cfg(test)]
     {
@@ -1323,6 +1318,8 @@ async fn dash_transfer(
     Ok(target)
 }
 
+/// 内置分片断点续传下载：先下到保存目录下的 staging（`.yunx_rs_{id}.tmp`），按 `plan` 签名复用磁盘分片续传，
+/// 支持同引擎有限重试（不跨引擎）；成功后移动到「同名自动编号」的最终路径并清理 staging，失败保留 staging 供续传。
 async fn builtin_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Result<PathBuf> {
     let id = rec.data.task.id;
     let dir = save_dir_path(&rec.data.save_dir);
