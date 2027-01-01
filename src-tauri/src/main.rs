@@ -416,6 +416,7 @@ async fn video_download(
     audio_url: Option<String>,
     audio_headers: Option<Vec<(String, String)>>,
     kind: Option<String>,
+    source_page_url: Option<String>,
 ) -> Result<u64, String> {
     let audio_url = audio_url.filter(|s| !s.trim().is_empty());
     let mut audio_headers = audio_headers.unwrap_or_default();
@@ -445,9 +446,14 @@ async fn video_download(
         }
     }
     let force_hls = kind.as_deref().map(|k| k.eq_ignore_ascii_case("hls")).unwrap_or(false);
-    mgr.add_with_options(url, file_name, headers, save_dir, engine, threads, audio_url, audio_headers, force_hls)
+    let id = mgr
+        .add_with_options(url, file_name, headers, save_dir, engine, threads, audio_url, audio_headers, force_hls)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(sp) = source_page_url {
+        mgr.set_source_page_url(id, sp);
+    }
+    Ok(id)
 }
 
 // ---------------- 任务管理 ----------------

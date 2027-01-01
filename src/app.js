@@ -1488,6 +1488,10 @@ function buildVideoView() {
         const safeTitle = String(info.title || 'video').replace(/[\\/:*?"<>|]/g, '_');
         const safeLabel = String(stream.label || '').replace(/[\\/:*?"<>|]/g, '_').trim();
         const name = safeLabel ? safeTitle + '_' + safeLabel + ext : safeTitle + ext;
+        const rawLink = String(resolveState.link || '').trim();
+        const extracted = typeof extractUrl === 'function' ? String(extractUrl(rawLink) || '').trim() : '';
+        const pageCandidate = extracted || rawLink;
+        const sourcePageUrl = /bilibili\.com|b23\.tv|bili2233\.cn/i.test(pageCandidate) ? pageCandidate : '';
         await invoke('video_download', {
           url: String(stream.url),
           fileName: name,
@@ -1498,6 +1502,7 @@ function buildVideoView() {
           audioUrl: String(stream.audio_url || ''),
           audioHeaders: Array.isArray(stream.audio_headers) ? stream.audio_headers : [],
           kind,
+          sourcePageUrl,
         });
         toast('已加入下载队列：' + name, 'success');
       } catch (err) {
@@ -2658,9 +2663,9 @@ async function openTaskLocation(idOrTask) {
 
 const TASK_ACTIONS = {
   pause: { command: 'task_pause', done: '已暂停' },
-  resume: { command: 'task_resume', done: '已重新开始下载' },
+  resume: { command: 'task_resume', done: '已继续下载' },
   cancel: { command: 'task_cancel', done: '已取消' },
-  retry: { command: 'task_retry', done: '已重新开始' },
+  retry: { command: 'task_retry', done: '已继续下载' },
 };
 
 async function runTaskAction(idOrTask, action, card) {

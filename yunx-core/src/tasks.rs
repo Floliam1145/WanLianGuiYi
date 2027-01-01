@@ -15,9 +15,10 @@
 //!
 //! 1. **请求头持久化不加密**：Kotlin 用 `CredentialCipher` 加密 `requestHeadersJson`；本模块不新增依赖
 //!    （禁用 crate 白名单里没有加密库），headers 以明文随任务 JSON 落盘，仅限本机数据目录。
-//! 2. **断点续传简化**：内置分片器 `download::fetch_to_file_parallel` 每次都会 `File::create` 重写分片，
-//!    没有「按压盘长度偏移续传」的能力；因此本模块 resume/retry 是**从 0 重新开始**（暂停时仍保留
-//!    已下载量用于展示，并保留临时分片目录直到下次启动/删除）。Kotlin 按 `part_*` / `seg_*` 长度续传。
+//! 2. **内置断点续传（对齐上游并简化结构）**：内置分片器 `download::fetch_to_file_parallel` 按固定分片区间
+//!    `part_{i}` 记录到 staging 的 `plan` 签名文件，`part_{i}` 按磁盘已有字节长度偏移续写并严格校验
+//!    `Content-Range`；`pause`（暂停）、`error`（失败）与进程重启保留 staging 分片，恢复/重试从断点接着下。
+//!    `cancel`（取消）与删除任务仍清理 staging（明确放弃进度的语义）。单流临时文件亦支持 206 校验续写。
 //! 3. **进度粒度**：`download.rs` 的分片器在**每个分片完成后**才回调一次（monitor 累加），大文件高速下载
 //!    时进度/速度更新比 Kotlin（每 chunk 回调）粗；小文件走流式回退时按 512KB 回调，正常。
 //! 4. **引擎生命周期**：aria2 / gopeed 按任务内联启动（`Aria2::start` / `Gopeed::start`），任务结束、
@@ -128,6 +129,9 @@ struct StoredTask {
     /// 强制按 HLS 处理（用于 URL 不含 .m3u8 字样的 m3u8 播放列表，避免误判成 mp4）
     #[serde(default)]
     force_hls: bool,
+    /// 原视频页链接（B站 等签名直链过期后断点续传自动重解析刷新直链用；空串表示无来源页）
+    #[serde(default)]
+    source_page_url: String,
 }
 
 /// 运行期记录：持久化数据 + 本次运行的序号 / 节流时间 / 速度采样器。
@@ -377,6 +381,7 @@ impl TaskManager {
                 audio_url: audio_url.unwrap_or_default().trim().to_string(),
                 audio_headers,
                 force_hls,
+                source_page_url: String::new(),
             };
             st.tasks.insert(id, TaskRecord::from_stored(data));
             persist(&self.inner.tasks_path, &st);
@@ -397,7 +402,7 @@ impl TaskManager {
         changed
     }
 
-    /// 继续（恢复）：paused/error/canceled → queued，由调度器按并发上限重新启动（当前内置下载器从 0 重下）。
+    /// 继续（恢复）：paused/error/canceled → queued，由调度器按并发上限重新启动（内置下载器按磁盘分片断点续传）。
     pub fn resume(&self, id: u64) -> bool {
         let changed = self.transition(id, Action::Resume, false);
         if changed {
@@ -537,6 +542,57 @@ impl TaskManager {
             self.pump();
         }
         changed
+    }
+
+    /// 记录任务的原始视频页链接（B站 签名直链过期后断点续传自动刷新直链用）。
+    pub fn set_source_page_url(&self, id: u64, page_url: String) {
+        let url = page_url.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut st = lock(&self.inner.state);
+            if let Some(rec) = st.tasks.get_mut(&id) {
+                if rec.data.source_page_url != url {
+                    rec.data.source_page_url = url;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            let st = lock(&self.inner.state);
+            persist(&self.inner.tasks_path, &st);
+        }
+    }
+
+    /// 重解析刷新直链后同步更新当前运行的任务 URL/请求头并落盘（仅当仍是本次运行 seq 时写入）。
+    fn update_transfer_links(
+        &self,
+        id: u64,
+        seq: u64,
+        url: String,
+        audio_url: String,
+        headers: Vec<(String, String)>,
+        audio_headers: Vec<(String, String)>,
+    ) {
+        let mut st = lock(&self.inner.state);
+        let mut changed = false;
+        if let Some(rec) = st.tasks.get_mut(&id) {
+            if rec.run_seq == seq {
+                rec.data.task.url = url;
+                rec.data.audio_url = audio_url;
+                rec.data.headers = headers;
+                rec.data.audio_headers = audio_headers;
+                changed = true;
+            }
+        }
+        if changed {
+            persist(&self.inner.tasks_path, &st);
+        }
     }
 
     /// 注册进度回调（每个任务状态变化时立即回调，下载中每 ≥500ms 回调一次）。
@@ -742,16 +798,10 @@ pub async fn run_download(mgr: &TaskManager, id: u64) -> Result<PathBuf> {
     // DASH 音视频分轨任务（如 B 站高清）：下载双轨后用 ffmpeg 无损合轨为单个 MP4
     if !rec.data.audio_url.trim().is_empty() {
         let staging = staging_path(id, &save_dir_path(&rec.data.save_dir));
-        match dash_transfer(mgr, &rec, seq, &staging).await {
-            Ok(path) => {
-                mgr.finish_ok(id, seq, &path);
-                return Ok(path);
-            }
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err(e);
-            }
-        }
+        // 失败保留 staging 内已下载的双轨与分片供断点续传；仅成功移动成品后由 dash_transfer 内部清理
+        let path = dash_transfer(mgr, &rec, seq, &staging).await?;
+        mgr.finish_ok(id, seq, &path);
+        return Ok(path);
     }
 
     // HLS（.m3u8/.m3u 转码流或显式 kind=hls 标记）交给 `crate::hls` 走播放列表下载，不做 Range 分片
@@ -993,11 +1043,97 @@ async fn fresh_headers_for_transfer(headers: &[(String, String)]) -> Vec<(String
 /// 用 staging 目录的原因：`download.rs` 的分片文件按 `.{file_name}.part{i}` 命名，
 /// 若文件名带子目录（文件夹下载保持目录结构）会和 part 命名拼歪；staging 内用扁平文件名最稳。
 /// 断点续传差异见文件头第 2 条（每次从 0 重下）。
-/// DASH 音视频分轨下载并合轨：并发下载视频轨与音频轨到 staging → ffmpeg `-c copy` 合成 MP4 → 移到目标位置。
-///
-/// - 复用内置分片下载器下两路流（支持进度平滑汇总、暂停/取消时 JoinSet 中止分片）；
-/// - 首次无本地 ffmpeg 时自动下载部署（阶段提示 `preparing_ffmpeg`），合轨阶段提示 `muxing`；
-/// - 绝不在音轨缺失/合轨失败时把无声视频当成功结果返回。
+fn retry_backoff_ms(round: usize) -> u64 {
+    #[cfg(test)]
+    {
+        (round as u64) * 40
+    }
+    #[cfg(not(test))]
+    {
+        match round {
+            1 => 2000,
+            _ => 5000,
+        }
+    }
+}
+
+fn url_path_key(u: &str) -> &str {
+    let no_query = u.split('?').next().unwrap_or(u);
+    if let Some(idx) = no_query.find("://") {
+        let rest = &no_query[idx + 3..];
+        return rest.find('/').map(|p| &rest[p..]).unwrap_or("");
+    }
+    no_query
+}
+
+/// 纯函数：从重解析出的流列表里挑选与原任务相同的流。
+/// 优先按 URL path（不含域名与 `?` 后签名参数）精确匹配（跨 CDN 换域名也能认出同一轨）；
+/// 匹配不到再按任务文件名 `_<label>.mp4` 的画质标签匹配。返回 `(流引用)`。
+fn pick_bili_resume_stream<'a>(
+    streams: &'a [crate::video::VideoStream],
+    old_video_url: &str,
+    task_name: &str,
+    want_dash: bool,
+) -> Option<&'a crate::video::VideoStream> {
+    let kind_ok = |s: &crate::video::VideoStream| {
+        if want_dash {
+            s.kind == "dash" && !s.audio_url.trim().is_empty()
+        } else {
+            s.kind != "hls" && s.audio_url.trim().is_empty()
+        }
+    };
+    let old_path = url_path_key(old_video_url);
+    if !old_path.is_empty() {
+        if let Some(found) = streams.iter().find(|s| kind_ok(s) && url_path_key(&s.url) == old_path) {
+            return Some(found);
+        }
+    }
+    let stem = task_name.strip_suffix(".mp4").or_else(|| task_name.strip_suffix(".MP4")).unwrap_or(task_name);
+    let label = stem.rsplit_once('_').map(|(_, l)| l).unwrap_or("").trim();
+    if !label.is_empty() {
+        if let Some(found) = streams.iter().find(|s| kind_ok(s) && s.label == label) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// B站 签名直链过期后：取账号库最新 B站 Cookie（无则退回原任务 Cookie）重新解析原视频页，
+/// 按相同流匹配回当前档位并返回新的 `(视频URL, 音频URL, 视频头, 音频头)`。
+async fn refresh_bili_links_for_task(
+    rec: &TaskRecord,
+) -> Result<(String, String, Vec<(String, String)>, Vec<(String, String)>)> {
+    let page_url = rec.data.source_page_url.trim();
+    if page_url.is_empty() {
+        bail!("任务无原视频页链接");
+    }
+    let store = crate::accounts::AccountStore::new();
+    let mut cookie = store.to_cookie("bilibili");
+    if cookie.trim().is_empty() {
+        if let Some((_, v)) = rec.data.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+            cookie = v.clone();
+        }
+    }
+    let info = crate::video_bilibili::parse(page_url, &cookie).await?;
+    let want_dash = !rec.data.audio_url.trim().is_empty();
+    let picked = pick_bili_resume_stream(&info.streams, &rec.data.task.url, &rec.data.task.name, want_dash)
+        .ok_or_else(|| anyhow!("重新解析后未找到与任务一致的清晰度流"))?;
+    let ah = if picked.audio_headers.is_empty() {
+        picked.headers.clone()
+    } else {
+        picked.audio_headers.clone()
+    };
+    Ok((
+        picked.url.clone(),
+        picked.audio_url.clone(),
+        picked.headers.clone(),
+        ah,
+    ))
+}
+
+/// DASH 音视频分轨断点续传 + 同引擎有限重试：
+/// - staging 入口与失败时均不清空；已合并完成的某轨输出文件（`video_stream.m4s` / `audio_stream.m4s`）存在即跳过该轨下载，
+///   未完成的轨由分片器按 `.part` 磁盘长度续传；ffmpeg 合轨失败重试时直接复用已下完的两轨，不重拉流。
 async fn dash_transfer(
     mgr: &TaskManager,
     rec: &TaskRecord,
@@ -1009,13 +1145,12 @@ async fn dash_transfer(
     let id = rec.data.task.id;
     let dir = save_dir_path(&rec.data.save_dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("创建保存目录失败：{}", dir.display()))?;
-    let _ = std::fs::remove_dir_all(staging);
     let v_dir = staging.join("v");
     let a_dir = staging.join("a");
     std::fs::create_dir_all(&v_dir).ok();
     std::fs::create_dir_all(&a_dir).ok();
 
-    // 1) 确保合轨工具 ffmpeg 就绪（已部署则直接返回，几乎零耗时）
+    // 确保 ffmpeg 就绪（仅准备一次；重试轮直接复用已就绪路径）
     mgr.set_phase_hint(id, seq, "preparing_ffmpeg");
     let ffmpeg = crate::ffmpeg::ensure_ffmpeg(|_, _| {}).await?;
     if !mgr.is_run_active(id, seq) {
@@ -1023,15 +1158,6 @@ async fn dash_transfer(
     }
     mgr.set_phase_hint(id, seq, "");
 
-    // 2) 并发下载视频轨与音轨（两路各自独立目录避免分片命名冲突，原子量汇总总进度）
-    let v_url = rec.data.task.url.clone();
-    let a_url = rec.data.audio_url.clone();
-    let v_headers = fresh_headers_for_transfer(&rec.data.headers).await;
-    let a_headers = if rec.data.audio_headers.is_empty() {
-        v_headers.clone()
-    } else {
-        rec.data.audio_headers.clone()
-    };
     let threads_v = ((rec.data.threads.clamp(2, 64)) / 2).max(1) as usize;
     let threads_a = ((rec.data.threads.clamp(2, 32)) / 2).max(1) as usize;
 
@@ -1039,7 +1165,6 @@ async fn dash_transfer(
     let dl_a = Arc::new(AtomicU64::new(0));
     let tot_v = Arc::new(AtomicU64::new(0));
     let tot_a = Arc::new(AtomicU64::new(0));
-
     let report_pair = {
         let (dv, da, tv, ta) = (dl_v.clone(), dl_a.clone(), tot_v.clone(), tot_a.clone());
         move || {
@@ -1048,44 +1173,139 @@ async fn dash_transfer(
             mgr.report_progress_with_phase(id, seq, sum_dl, sum_tot, "");
         }
     };
-    let rp_v = report_pair.clone();
-    let rp_a = report_pair;
 
-    let v_task = download::fetch_to_file_parallel(
-        &v_url,
-        "video_stream.m4s",
-        &v_dir,
-        &v_headers,
-        threads_v,
-        move |p| {
-            dl_v.store(p.downloaded, Ordering::Relaxed);
-            if let Some(t) = p.total {
-                tot_v.store(t, Ordering::Relaxed);
+    let max_retries = 2usize;
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut got_pair: Option<(PathBuf, PathBuf)> = None;
+
+    for round in 0..=max_retries {
+        if !mgr.is_run_active(id, seq) {
+            bail!("任务已暂停或取消");
+        }
+        if round > 0 {
+            tokio::time::sleep(Duration::from_millis(retry_backoff_ms(round))).await;
+            if !mgr.is_run_active(id, seq) {
+                bail!("任务已暂停或取消");
             }
-            rp_v();
-        },
-    );
-    let a_task = download::fetch_to_file_parallel(
-        &a_url,
-        "audio_stream.m4s",
-        &a_dir,
-        &a_headers,
-        threads_a,
-        move |p| {
-            dl_a.store(p.downloaded, Ordering::Relaxed);
-            if let Some(t) = p.total {
-                tot_a.store(t, Ordering::Relaxed);
+        }
+
+        let mut v_url = rec.data.task.url.clone();
+        let mut a_url = rec.data.audio_url.clone();
+        let mut v_headers = fresh_headers_for_transfer(&rec.data.headers).await;
+        let mut a_headers = if rec.data.audio_headers.is_empty() {
+            v_headers.clone()
+        } else {
+            fresh_headers_for_transfer(&rec.data.audio_headers).await
+        };
+
+        // 重试轮若保存了 B站 原视频页链接，重新解析刷新过期签名直链（视频+音频一起换）并落盘
+        if round > 0 && !rec.data.source_page_url.trim().is_empty() {
+            match refresh_bili_links_for_task(rec).await {
+                Ok((nu, na, nh, nah)) => {
+                    v_url = nu;
+                    if !na.trim().is_empty() {
+                        a_url = na;
+                    }
+                    v_headers = nh;
+                    a_headers = nah;
+                    mgr.update_transfer_links(
+                        id,
+                        seq,
+                        v_url.clone(),
+                        a_url.clone(),
+                        v_headers.clone(),
+                        a_headers.clone(),
+                    );
+                    eprintln!("[tasks] 任务 {id} DASH 断点续传已刷新 B站 签名直链");
+                }
+                Err(e) => {
+                    eprintln!("[tasks] 任务 {id} 刷新 B站 直链失败（继续用原链接尝试）：{e:#}");
+                }
             }
-            rp_a();
-        },
-    );
-    let (v_path, a_path) = tokio::try_join!(v_task, a_task)
-        .map_err(|e| anyhow!("音视频分轨下载失败：{e:#}"))?;
-    if !mgr.is_run_active(id, seq) {
-        bail!("任务已暂停或取消");
+        }
+
+        let v_out = v_dir.join("video_stream.m4s");
+        let a_out = a_dir.join("audio_stream.m4s");
+        let v_complete = v_out.is_file() && std::fs::metadata(&v_out).map(|m| m.len() > 0).unwrap_or(false);
+        let a_complete = a_out.is_file() && std::fs::metadata(&a_out).map(|m| m.len() > 0).unwrap_or(false);
+
+        dl_v.store(if v_complete { std::fs::metadata(&v_out).map(|m| m.len()).unwrap_or(0) } else { 0 }, Ordering::Relaxed);
+        dl_a.store(if a_complete { std::fs::metadata(&a_out).map(|m| m.len()).unwrap_or(0) } else { 0 }, Ordering::Relaxed);
+        tot_v.store(if v_complete { dl_v.load(Ordering::Relaxed) } else { 0 }, Ordering::Relaxed);
+        tot_a.store(if a_complete { dl_a.load(Ordering::Relaxed) } else { 0 }, Ordering::Relaxed);
+        report_pair();
+
+        let rp_v = report_pair.clone();
+        let rp_a = report_pair.clone();
+        let dv_c = dl_v.clone();
+        let tv_c = tot_v.clone();
+        let da_c = dl_a.clone();
+        let ta_c = tot_a.clone();
+
+        let v_task = async {
+            if v_complete {
+                return Ok(v_out.clone());
+            }
+            download::fetch_to_file_parallel(
+                &v_url,
+                "video_stream.m4s",
+                &v_dir,
+                &v_headers,
+                threads_v,
+                move |p| {
+                    dv_c.store(p.downloaded, Ordering::Relaxed);
+                    if let Some(t) = p.total {
+                        tv_c.store(t, Ordering::Relaxed);
+                    }
+                    rp_v();
+                },
+            )
+            .await
+        };
+        let a_task = async {
+            if a_complete {
+                return Ok(a_out.clone());
+            }
+            download::fetch_to_file_parallel(
+                &a_url,
+                "audio_stream.m4s",
+                &a_dir,
+                &a_headers,
+                threads_a,
+                move |p| {
+                    da_c.store(p.downloaded, Ordering::Relaxed);
+                    if let Some(t) = p.total {
+                        ta_c.store(t, Ordering::Relaxed);
+                    }
+                    rp_a();
+                },
+            )
+            .await
+        };
+
+        match tokio::try_join!(v_task, a_task) {
+            Ok(pair) => {
+                if !mgr.is_run_active(id, seq) {
+                    bail!("任务已暂停或取消");
+                }
+                got_pair = Some(pair);
+                break;
+            }
+            Err(e) => {
+                eprintln!("[tasks] 任务 {id} DASH 分轨第 {} 次尝试失败（保留断点供续传）：{e:#}", round + 1);
+                last_err = Some(e);
+            }
+        }
     }
 
-    // 3) ffmpeg 无损合轨（阶段提示 muxing，并显示 100% 进度）
+    let (v_path, a_path) = got_pair.ok_or_else(|| {
+        anyhow!(
+            "音视频分轨下载失败（已保留断点分片，重试可继续）：{}",
+            last_err.map(|e| format!("{e:#}")).unwrap_or_default()
+        )
+    })?;
+
+    // 3) ffmpeg 无损合轨（失败也保留已下完的两轨，手动重试直接跳过重下两轨）
     let total_bytes = std::fs::metadata(&v_path).map(|m| m.len()).unwrap_or(0)
         .saturating_add(std::fs::metadata(&a_path).map(|m| m.len()).unwrap_or(0));
     mgr.set_phase_hint(id, seq, "muxing");
@@ -1096,7 +1316,7 @@ async fn dash_transfer(
         bail!("任务已暂停或取消");
     }
 
-    // 4) 移到最终文件位置（同名自动编号）并清理临时流
+    // 4) 移到最终文件位置并清理临时流与分片目录
     let target = prepare_save_target(&dir, &rec.data.task.name)?;
     let target = move_file(&out_mp4, &target)?;
     let _ = std::fs::remove_dir_all(staging);
@@ -1110,40 +1330,69 @@ async fn builtin_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Resu
         .with_context(|| format!("创建保存目录失败：{}", dir.display()))?;
 
     let staging = staging_path(id, &dir);
-    // 上次中断留下的分片不参与续传（差异 2），清掉重新开始，避免半截 part 混入
-    let _ = std::fs::remove_dir_all(&staging);
+    // 断点续传：入口不再清空 staging（分片能否复用由 download 层 plan 签名判定）
     std::fs::create_dir_all(&staging)
         .with_context(|| format!("创建临时目录失败：{}", staging.display()))?;
 
     let flat = flat_file_name(&rec.data.task.name);
-    let url = rec.data.task.url.clone();
-    let headers = fresh_headers_for_transfer(&rec.data.headers).await;
     let threads = rec.data.threads.clamp(1, 16384) as usize;
+    let max_retries = 2usize;
+    let mut last_err: Option<anyhow::Error> = None;
 
-    let result = download::fetch_to_file_parallel(
-        &url,
-        &flat,
-        &staging,
-        &headers,
-        threads,
-        |progress| {
-            mgr.report_progress(id, seq, progress.downloaded, progress.total.unwrap_or(0), progress.merging);
-        },
-    )
-    .await;
-
-    let produced = match result {
-        Ok(path) => path,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(e.context("内置分片下载失败"));
+    for round in 0..=max_retries {
+        if !mgr.is_run_active(id, seq) {
+            bail!("任务已暂停或取消");
         }
-    };
+        if round > 0 {
+            tokio::time::sleep(Duration::from_millis(retry_backoff_ms(round))).await;
+            if !mgr.is_run_active(id, seq) {
+                bail!("任务已暂停或取消");
+            }
+        }
 
-    let target = prepare_save_target(&dir, &rec.data.task.name)?;
-    let target = move_file(&produced, &target)?;
-    let _ = std::fs::remove_dir_all(&staging);
-    Ok(target)
+        let mut url = rec.data.task.url.clone();
+        let mut headers = fresh_headers_for_transfer(&rec.data.headers).await;
+        if round > 0 && !rec.data.source_page_url.trim().is_empty() {
+            if let Ok((nu, _na, nh, _nah)) = refresh_bili_links_for_task(rec).await {
+                url = nu;
+                headers = nh;
+                mgr.update_transfer_links(
+                    id,
+                    seq,
+                    url.clone(),
+                    rec.data.audio_url.clone(),
+                    headers.clone(),
+                    rec.data.audio_headers.clone(),
+                );
+            }
+        }
+
+        let result = download::fetch_to_file_parallel(
+            &url,
+            &flat,
+            &staging,
+            &headers,
+            threads,
+            |progress| {
+                mgr.report_progress(id, seq, progress.downloaded, progress.total.unwrap_or(0), progress.merging);
+            },
+        )
+        .await;
+
+        match result {
+            Ok(produced) => {
+                let target = prepare_save_target(&dir, &rec.data.task.name)?;
+                let target = move_file(&produced, &target)?;
+                let _ = std::fs::remove_dir_all(&staging);
+                return Ok(target);
+            }
+            Err(e) => {
+                eprintln!("[tasks] 任务 {id} 内置下载第 {} 次尝试失败（保留断点供续传）：{e:#}", round + 1);
+                last_err = Some(e.context("内置分片下载失败"));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("内置分片下载失败")))
 }
 
 // ---------------------------------------------------------------------------
@@ -2018,6 +2267,7 @@ mod tests {
             audio_url: String::new(),
             audio_headers: Vec::new(),
             force_hls: false,
+            source_page_url: String::new(),
             task: running,
             save_dir: "C:/Downloads".to_string(),
             threads: 8,
@@ -2132,6 +2382,7 @@ mod tests {
             audio_url: String::new(),
             audio_headers: Vec::new(),
             force_hls: false,
+            source_page_url: String::new(),
                 task: task.clone(),
                 save_dir: out_dir.to_string_lossy().into_owned(),
                 threads: 4,
@@ -2157,6 +2408,7 @@ mod tests {
             audio_url: String::new(),
             audio_headers: Vec::new(),
             force_hls: false,
+            source_page_url: String::new(),
             task: task.clone(),
             save_dir: out_dir.to_string_lossy().into_owned(),
             threads: 4,
@@ -2190,6 +2442,7 @@ mod tests {
             audio_url: String::new(),
             audio_headers: Vec::new(),
             force_hls: false,
+            source_page_url: String::new(),
                 task: Task {
                     id: 7001,
                     name: "paused.bin".into(),
@@ -2215,6 +2468,7 @@ mod tests {
             audio_url: String::new(),
             audio_headers: Vec::new(),
             force_hls: false,
+            source_page_url: String::new(),
                 task: Task {
                     id: 7002,
                     name: "bad-target".into(),
@@ -2543,6 +2797,7 @@ mod tests {
             audio_url: String::new(),
             audio_headers: Vec::new(),
             force_hls: false,
+            source_page_url: String::new(),
             task: Task {
                 id: 1,
                 name: "f.bin".to_string(),
@@ -2691,10 +2946,160 @@ mod tests {
         assert_eq!(t.engine, "builtin", "失败后任务引擎标记不得被切换");
         assert!(t.error.contains("412"), "应如实报出 412 原因，实际：{}", t.error);
         assert!(!t.error.contains("aria2"), "不得出现回退/切换 aria2 报错：{}", t.error);
-        assert!(elapsed < Duration::from_secs(4), "不得触发 6s/12s 退避重跑循环，实际耗时 {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(4), "不得触发旧的 6s/12s 清目录重跑循环，实际耗时 {elapsed:?}");
         let total_hits = hits.load(Ordering::SeqCst);
-        assert!(total_hits <= 3, "整任务不应重下多轮，仅首轮探测+单流尝试，实际请求数 {total_hits}");
+        // 同引擎安全重试最多 3 轮（每轮 probe+单流共 2 次请求 = 6 次），全程 412 返回 0 字节无任何已下数据被重下，且绝不切 aria2
+        assert!(total_hits <= 8, "同引擎空数据重试请求数应受控（≤8），实际 {total_hits}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pick_bili_resume_stream_matches_by_path_then_label() {
+        use crate::video::VideoStream;
+        let mk = |label: &str, url: &str, kind: &str, audio: &str| VideoStream {
+            label: label.to_string(),
+            url: url.to_string(),
+            kind: kind.to_string(),
+            headers: vec![("Referer".into(), "https://www.bilibili.com/".into())],
+            audio_url: audio.to_string(),
+            audio_headers: Vec::new(),
+        };
+        let streams = vec![
+            mk("1080P", "https://cdn-new.bilivideo.com/upgcxcode/47/78/123-1-30080.m4s?deadline=999&upsig=bbb", "dash", "https://cdn-new.bilivideo.com/upgcxcode/47/78/123-1-30280.m4s?deadline=999"),
+            mk("720P", "https://cdn-new.bilivideo.com/upgcxcode/47/78/123-1-20064.m4s?deadline=999", "dash", "https://cdn-new.bilivideo.com/a.m4s"),
+        ];
+        // 旧链接域名不同、签名不同，但 path 一致 → 精确匹配 1080P 那条（含新音频 URL）
+        let picked = pick_bili_resume_stream(
+            &streams,
+            "https://upos-old.bilivideo.com/upgcxcode/47/78/123-1-30080.m4s?deadline=111&upsig=aaa",
+            "标题_1080P.mp4",
+            true,
+        )
+        .expect("should match by path");
+        assert_eq!(picked.label, "1080P");
+        assert!(picked.audio_url.contains("30280.m4s"), "应一起换到新音轨签名地址");
+
+        // path 完全变了 → 按文件名中的画质标签回退匹配 1080P 而不是最高档/其它档
+        let streams2 = vec![
+            mk("720P", "https://x/new-720.m4s", "dash", "https://x/a.m4s"),
+            mk("1080P", "https://x/new-1080.m4s", "dash", "https://x/a2.m4s"),
+        ];
+        let p2 = pick_bili_resume_stream(&streams2, "https://x/old-unknown.m4s", "视频_1080P.mp4", true).unwrap();
+        assert_eq!(p2.label, "1080P");
+        assert!(pick_bili_resume_stream(&streams2, "https://x/old.m4s", "视频_1080P.mp4", false).is_none(), "非 DASH 任务不应误配 DASH 流");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn builtin_task_error_retry_resumes_parts_without_redownloading_done_part() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 6MiB → threads=4 时 part_size=2MiB、part_count=3
+        let payload: Vec<u8> = (0..6 * 1024 * 1024usize).map(|i| (i % 253) as u8).collect();
+        let total = payload.len() as u64;
+        let part_size: u64 = 2 * 1024 * 1024;
+        assert_eq!(download::compute_part_layout(total, 4), (3, part_size));
+
+        let fail_rest = Arc::new(AtomicBool::new(true));
+        let ranges: Arc<StdMutex<Vec<(u64, u64)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fail_srv = fail_rest.clone();
+        let ranges_srv = ranges.clone();
+        let data_srv = Arc::new(payload.clone());
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let data = data_srv.clone();
+                let log = ranges_srv.clone();
+                let fail_flag = fail_srv.clone();
+                tokio::spawn(async move {
+                    let read_fut = async {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 { return None; }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") { return Some(String::from_utf8_lossy(&buf).to_string()); }
+                            if buf.len() > 16384 { return None; }
+                        }
+                    };
+                    let Ok(Some(text)) = tokio::time::timeout(Duration::from_secs(5), read_fut).await else { return };
+                    let mut range = None;
+                    for line in text.lines() {
+                        if line.to_ascii_lowercase().starts_with("range:") {
+                            if let Some(spec) = line.split(':').nth(1).map(str::trim).and_then(|s| s.strip_prefix("bytes=")) {
+                                if let Some((a, b)) = spec.split_once('-') {
+                                    let s0: u64 = a.parse().unwrap_or(0);
+                                    let e0: u64 = if b.is_empty() { total - 1 } else { b.parse::<u64>().unwrap_or(total - 1).min(total - 1) };
+                                    range = Some((s0, e0));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((s0, e0)) = range {
+                        log.lock().unwrap().push((s0, e0));
+                        if fail_flag.load(Ordering::SeqCst) && s0 >= part_size {
+                            let _ = sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            return;
+                        }
+                        let body = &data[s0 as usize..=e0 as usize];
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                            body.len(), s0, e0, total
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    } else {
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n", data.len());
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&data).await;
+                    }
+                });
+            }
+        });
+
+        let dir = temp_dir("builtin-resume-e2e");
+        let manager = TaskManager::new_with_path(dir.join("tasks.json"));
+        let save_dir = dir.join("out").to_string_lossy().into_owned();
+        let id = manager
+            .add(
+                format!("http://{addr}/file.bin"),
+                "video.bin".to_string(),
+                vec![],
+                save_dir.clone(),
+                "builtin".to_string(),
+                4,
+            )
+            .await
+            .expect("add");
+
+        let settled1 = wait_until_settled(&manager, Duration::from_secs(15)).await;
+        assert_eq!(settled1[0].status, STATUS_ERROR, "服务端 500 未放行前应报错：{:?}", settled1[0].error);
+        let staging = dir.join("out").join(format!(".yunx_rs_{id}.tmp"));
+        assert!(staging.is_dir(), "失败后 staging 目录必须保留供续传");
+        let part0 = staging.join(".video.bin.part0");
+        assert_eq!(std::fs::metadata(&part0).map(|m| m.len()).unwrap_or(0), part_size, "第 0 片应已完整落盘");
+        let phase1_reqs: Vec<(u64, u64)> = ranges.lock().unwrap().iter().copied().filter(|(s, e)| !(*s == 0 && *e == 0)).collect();
+        assert!(!phase1_reqs.iter().any(|(s, e)| *s == 0 && *e >= part_size), "phase1 不应把第 0 片从 0 整段重复拉取：{phase1_reqs:?}");
+
+        ranges.lock().unwrap().clear();
+        fail_rest.store(false, Ordering::SeqCst);
+        assert!(manager.retry(id), "error 任务应允许重试");
+        let settled2 = wait_until_settled(&manager, Duration::from_secs(20)).await;
+        assert_eq!(settled2[0].status, STATUS_DONE, "恢复后应下载完成：{:?}", settled2[0].error);
+        assert_eq!(std::fs::read(&settled2[0].save_path).unwrap(), payload, "续传合并后的文件必须与源字节完全一致");
+
+        let reqs: Vec<(u64, u64)> = ranges.lock().unwrap().iter().copied().filter(|(s, e)| !(*s == 0 && *e == 0)).collect();
+        assert!(!reqs.iter().any(|(s, _)| *s < part_size), "恢复阶段绝不应重新请求已下完的第 0 片区间：{reqs:?}");
+        let resumed_bytes: u64 = reqs.iter().map(|(s, e)| e - s + 1).sum();
+        assert_eq!(resumed_bytes, total - part_size, "恢复阶段拉取的字节数应恰好等于剩余未下字节");
+        assert!(!staging.exists(), "完成后 staging 必须清理掉");
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

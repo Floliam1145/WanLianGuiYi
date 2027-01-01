@@ -154,6 +154,7 @@ export const EN = {
   "已退出": "Quit",
   "已重命名": "Renamed",
   "已重新开始": "Restarted",
+  "已继续下载": "Resuming download",
   "并自行承担使用风险；请勿用于任何侵犯他人权益的用途。": "and use at your own risk. Do not use it to infringe others' rights.",
   "应用启动失败：": "App failed to start: ",
   "开始下载": "Start download",
