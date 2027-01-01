@@ -23,9 +23,9 @@
 //! 4. **引擎生命周期**：aria2 / gopeed 按任务内联启动（`Aria2::start` / `Gopeed::start`），任务结束、
 //!    暂停或删除时随 `Drop` 退出引擎进程；Kotlin 桌面版复用应用级引擎实例。因此本模块没有
 //!    `externalTaskId` 字段与「删除时通知引擎取消」的钩子——引擎进程随任务一起没了。
-//! 5. **引擎不可用回退内置**：`engine=aria2/gopeed` 但本机没有可执行文件时，回退内置分片下载
-//!    （回退只打日志；若内置也失败，错误信息会带上回退原因，成功则任务正常 done）。
-//!    Kotlin 在「已启用外部引擎」时是任务直接失败、绝不静默回退——两种行为差异在此显式注明。
+//! 5. **绝不跨引擎回退（按用户要求）**：任务选定 `builtin` / `aria2` / `gopeed` 中哪个引擎就用哪个跑到底；
+//!    内置遇到 412 也不自动改用 aria2、外部引擎不可用也不自动退回内置，整任务不因保底而清零从头重下，
+//!    失败直接把真实原因写入任务 `error`（用户可手动重试）。
 //! 6. **HLS 复用 `crate::hls`**：`.m3u8/.m3u` 任务统一交给 `hls::download_hls`（hls.rs 的实现），
 //!    它负责 HTTPS 校验、跨源敏感头裁剪、重定向、`EXT-X-MAP` 初始化段与分片并发下载。
 //!    因此 **http 的 m3u8 会直接报错**（hls.rs 的安全策略），`EXT-X-KEY` 加密流 /
@@ -725,12 +725,6 @@ impl TaskManager {
 // 对外下载执行函数（调度器内部使用；也可由外部手动驱动）
 // ---------------------------------------------------------------------------
 
-/// 判断错误是否是夸克 CDN 的 HTTP 412（临时风控）。
-fn is_quark_412(e: &anyhow::Error) -> bool {
-    let m = format!("{e:#}");
-    m.contains("HTTP 412") || m.contains("412 Precondition Failed")
-}
-
 /// 执行单个任务的下载：按 engine 分发（HLS / builtin 分片 / aria2 / gopeed），
 /// 过程中更新 downloaded/total/speed 并回调，成功时把任务置为 `done` 并返回保存路径。
 ///
@@ -767,61 +761,11 @@ pub async fn run_download(mgr: &TaskManager, id: u64) -> Result<PathBuf> {
         return Ok(path);
     }
 
+    // 严格按用户选择的引擎执行：不跨引擎切换保底、不整任务清零重跑，失败直接把原因交给调度器记为 error
     let path = match rec.data.task.engine.as_str() {
-        "aria2" => match aria2_transfer(mgr, &rec, seq).await {
-            Ok(path) => path,
-            Err(e) if e.downcast_ref::<EngineUnavailable>().is_some() => {
-                // 找不到 aria2c → 回退内置（差异 5，文件头已注明）
-                let reason = format!("{e:#}");
-                eprintln!("[tasks] 任务 {id}：{reason}，回退内置分片下载");
-                builtin_transfer(mgr, &rec, seq).await.map_err(|e2| {
-                    anyhow!("{reason}；回退内置分片下载也失败：{e2:#}")
-                })?
-            }
-            Err(e) => return Err(e),
-        },
-        "gopeed" => match gopeed_transfer(mgr, &rec, seq).await {
-            Ok(path) => path,
-            Err(e) if e.downcast_ref::<EngineUnavailable>().is_some() => {
-                let reason = format!("{e:#}");
-                eprintln!("[tasks] 任务 {id}：{reason}，回退内置分片下载");
-                builtin_transfer(mgr, &rec, seq).await.map_err(|e2| {
-                    anyhow!("{reason}；回退内置分片下载也失败：{e2:#}")
-                })?
-            }
-            Err(e) => return Err(e),
-        },
-        // builtin / 未知引擎（normalize 已兜底，这里再兜一次）
-        _ => {
-            let mut last = builtin_transfer(mgr, &rec, seq).await;
-            // 夸克 CDN 的 HTTP 412 是临时风控（同时间 aria2/curl 也会 412，过一会儿会解除）：
-            // 先退避重试内置两次，仍 412 再让 aria2 兜底。
-            if let Err(e) = &last {
-                if is_quark_412(e) {
-                    for round in 1..=2u64 {
-                        let wait = 6 * round;
-                        eprintln!("[tasks] 任务 {id}：内置下载遇到 HTTP 412（夸克 CDN 临时风控），{wait}s 后重试 {round}/2");
-                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                        last = builtin_transfer(mgr, &rec, seq).await;
-                        match &last {
-                            Ok(_) => break,
-                            Err(e2) if !is_quark_412(e2) => break,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            match last {
-                Ok(path) => path,
-                Err(e) if is_quark_412(&e) => {
-                    eprintln!("[tasks] 任务 {id}：内置重试仍 HTTP 412，改用 aria2 重试");
-                    aria2_transfer(mgr, &rec, seq).await.map_err(|e2| {
-                        anyhow!("{e:#}；自动改用 aria2 重试也失败：{e2:#}")
-                    })?
-                }
-                Err(e) => return Err(e),
-            }
-        },
+        "aria2" => aria2_transfer(mgr, &rec, seq).await?,
+        "gopeed" => gopeed_transfer(mgr, &rec, seq).await?,
+        _ => builtin_transfer(mgr, &rec, seq).await?,
     };
     mgr.finish_ok(id, seq, &path);
     Ok(path)
@@ -1026,7 +970,7 @@ fn apply_refreshed_quark_headers(headers: &[(String, String)], fresh_cookie: &st
     out
 }
 
-/// 下载发起前刷新夸克会话 `__puus`（内置 / aria2 / gopeed 通用；412 重试与兜底每次调用本模块函数也会重新刷新）。
+/// 下载发起前刷新夸克会话 `__puus`（内置 / aria2 / gopeed 通用）。
 ///
 /// 只有同时满足「Referer 为 pan.quark.cn 且 Cookie 含精确 `__pus=`/`__puus=` 键」才判定为夸克任务：
 /// 同源的 UC Cookie 也含 `__pus`/`__puus`（Referer 为 drive.uc.cn），绝不能把 UC Cookie 发到夸克接口。
@@ -1206,18 +1150,6 @@ async fn builtin_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Resu
 // aria2 / gopeed 引擎
 // ---------------------------------------------------------------------------
 
-/// 「引擎不可用」的专用错误：只有这类错误才回退内置下载（网络/任务失败不回退）。
-#[derive(Debug)]
-struct EngineUnavailable(String);
-
-impl std::fmt::Display for EngineUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl std::error::Error for EngineUnavailable {}
-
 /// aria2 引擎：启动本机 aria2c（随机端口 RPC）→ addUri → 轮询 tellStatus → 移动到最终路径。
 ///
 /// 与 Kotlin 差异：引擎按任务内联启动，任务结束/暂停即退出（文件头差异 4）。
@@ -1228,9 +1160,9 @@ async fn aria2_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Result
         .with_context(|| format!("创建保存目录失败：{}", dir.display()))?;
     let flat = flat_file_name(&rec.data.task.name);
 
-    let engine = aria2::Aria2::shared().await.map_err(|e| {
-        anyhow::Error::new(EngineUnavailable(format!("aria2 引擎不可用：{e:#}")))
-    })?;
+    let engine = aria2::Aria2::shared()
+        .await
+        .map_err(|e| anyhow!("aria2 引擎不可用：{e:#}"))?;
     let fresh_headers = fresh_headers_for_transfer(&rec.data.headers).await;
     let gid = engine
         .add_uri_with_threads(
@@ -1279,9 +1211,9 @@ async fn gopeed_transfer(mgr: &TaskManager, rec: &TaskRecord, seq: u64) -> Resul
         .with_context(|| format!("创建保存目录失败：{}", dir.display()))?;
     let flat = flat_file_name(&rec.data.task.name);
 
-    let engine = gopeed::Gopeed::shared().await.map_err(|e| {
-        anyhow::Error::new(EngineUnavailable(format!("gopeed 引擎不可用：{e:#}")))
-    })?;
+    let engine = gopeed::Gopeed::shared()
+        .await
+        .map_err(|e| anyhow!("gopeed 引擎不可用：{e:#}"))?;
     let fresh_headers = fresh_headers_for_transfer(&rec.data.headers).await;
     let external_id = engine
         .add_task_with_threads(
@@ -2698,6 +2630,71 @@ mod tests {
         assert_eq!(final_task.status, STATUS_DONE);
         assert_eq!(final_task.phase, "", "phase must be cleared after done");
         assert_eq!(final_task.downloaded, payload.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn builtin_412_fails_without_engine_switch_or_full_restart() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_srv = hits.clone();
+        let stop_srv = stop.clone();
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let body = "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(body.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = temp_dir("builtin-412-no-fallback");
+        let tasks_path = dir.join("tasks.json");
+        let manager = TaskManager::new_with_path(tasks_path);
+        let t0 = Instant::now();
+        manager
+            .add(
+                format!("http://{addr}/file.bin"),
+                "f.bin".to_string(),
+                vec![],
+                dir.join("out").to_string_lossy().into_owned(),
+                "builtin".to_string(),
+                4,
+            )
+            .await
+            .expect("add task");
+
+        let settled = wait_until_settled(&manager, Duration::from_secs(6)).await;
+        let elapsed = t0.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+
+        assert_eq!(settled.len(), 1);
+        let t = &settled[0];
+        assert_eq!(t.status, STATUS_ERROR);
+        assert_eq!(t.engine, "builtin", "失败后任务引擎标记不得被切换");
+        assert!(t.error.contains("412"), "应如实报出 412 原因，实际：{}", t.error);
+        assert!(!t.error.contains("aria2"), "不得出现回退/切换 aria2 报错：{}", t.error);
+        assert!(elapsed < Duration::from_secs(4), "不得触发 6s/12s 退避重跑循环，实际耗时 {elapsed:?}");
+        let total_hits = hits.load(Ordering::SeqCst);
+        assert!(total_hits <= 3, "整任务不应重下多轮，仅首轮探测+单流尝试，实际请求数 {total_hits}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
